@@ -43,6 +43,10 @@ check that both pages still render.
   `penalty_last_n`, `session_id`) are named in each request's schema and kept where the model takes them.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs
   to the API's port.
+- `/v1/native/sessions` creates an isolated session (`POST` with `model` and `n_ctx`). `POST .../infer` continues
+  that session from its own tokens, without the conversation cache. `GET` and `PUT .../state` export and import
+  the opaque `BSLTKV01` image. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
+  geometry. A restore rejection is HTTP 409 with `size mismatch`. A context overflow includes `WINDOW_EXCEEDED`.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.

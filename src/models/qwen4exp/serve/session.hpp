@@ -137,6 +137,14 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
+    basalt::model::ModelSession::NativeGeom native_geom() const override {
+        basalt::model::ModelSession::NativeGeom g;
+        g.attention_layers = e_.g.n_qsa_layers();
+        g.gdn_layers = e_.g.n_gdn_layers();
+        g.kv_heads = e_.g.n_head_kv;
+        g.head_dim = e_.g.head_dim;
+        return g;
+    }
 
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();

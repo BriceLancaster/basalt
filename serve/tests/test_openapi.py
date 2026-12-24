@@ -22,6 +22,8 @@ COVERED = set(POST_ONLY_PATHS) | {
     "/v1/models", "/v1/models/{model}", "/health", "/metrics", "/props", "/slots", "/status", "/v1/status",
     "/v1/load", "/v1/unload", "/sleep", "/wake", "/pause", "/v1/vram", "/v1/trace", "/v1/cache/clear",
     "/v1/answer_now", "/apply-template",
+    "/v1/native/sessions", "/v1/native/sessions/{session_id}", "/v1/native/sessions/{session_id}/infer",
+    "/v1/native/sessions/{session_id}/state", "/v1/native/geometry",
 }
 
 

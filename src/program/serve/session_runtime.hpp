@@ -11,6 +11,7 @@
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/native_kv.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
@@ -30,6 +31,7 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <thread>
 
@@ -158,6 +160,19 @@ public:
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    // native_session.cpp
+    struct NativeSession {
+        int slot = 0;
+        int64_t n_ctx = 0;
+        std::vector<int32_t> ids;
+    };
+    std::map<std::string, NativeSession> native_;
+    void native_command(const std::string& cmd) override;
+    basalt::core::NativeKvIdentity native_identity(int64_t n_ctx) const;
+    int native_free_slot() const;
+    bool native_bind(const std::string& id, std::string& e);
+    bool native_capture(NativeSession& s, basalt::core::SavedConversation& image, std::string& e);
+    bool native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because

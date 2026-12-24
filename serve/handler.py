@@ -33,6 +33,7 @@ from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
+from serve.handler_native import NativeRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
 
@@ -158,7 +159,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, NativeRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -415,37 +416,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
-            if path.startswith("/fonts/"):
-                name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
-                if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
-                    self._json(404, {"error": {"message": "not found"}})
+            if path.startswith("/fonts/") or path.startswith("/web/"):
+                return self._static(path)
+            if path.startswith("/v1/native"):
+                if not self._authorized():
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "font/woff2")
-                self.send_header("Cache-Control", "max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if path.startswith("/web/"):
-                name = path[len("/web/"):]
-                types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
-                f = ROOT / "serve" / "web" / name
-                ext = os.path.splitext(name)[1]
-                if "/" in name or "\\" in name or ext not in types or not f.is_file():
-                    self._json(404, {"error": {"message": "not found"}})
-                    return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._native_get(path)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
                 return self._json(200, openapi_spec(build["version"] if build else None))
@@ -773,6 +749,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     except ValueError as e:
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path.startswith("/v1/native"):
+                    return self._native_post(path, req)
                 if path == "/v1/cache/clear":                # empty the conversation cache's RAM and disk tiers
                     try:
                         self._json(200, router.clear_cache())

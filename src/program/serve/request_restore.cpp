@@ -235,6 +235,19 @@ Flow Request::restore() {
     const auto select_sources = [&] {
         resume = 0;
         from_live = false;
+        if (runtime_.native_infer_) {   // a native session continues from its own tokens, never the conversation cache
+            if (!runtime_.live.empty() && starts_with(runtime_.live, runtime_.live_imgs)) {
+                resume = (int64_t) runtime_.live.size();
+                from_live = true;
+            }
+            slot_source = -1;
+            parked = {};
+            in_tokens = 0;
+            in_live = false;
+            on_disk = {};
+            from_disk = false;
+            return;
+        }
         if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
             if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
             for (const ConvCheckpoint& c : runtime_.checks)

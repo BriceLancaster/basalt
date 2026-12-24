@@ -294,6 +294,11 @@ if(BUILD_TESTING)
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
+  add_executable(native_kv_test tests/core/native_kv_test.cpp)
+  target_include_directories(native_kv_test PRIVATE include)
+  target_link_libraries(native_kv_test PRIVATE platform warnings)
+  basalt_cpu_test(NAME native_kv_test COMMAND native_kv_test)
+  set_tests_properties(native_kv_test PROPERTIES TIMEOUT 60)
   # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
   # allocator and the OS memory query, and nothing from the GPU runtime.
   add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)

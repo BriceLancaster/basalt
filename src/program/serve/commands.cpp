@@ -381,6 +381,17 @@ Flow Runtime::dispatch() {
         if (admit_hold) rest.erase(more, 7);
         line = std::string(bimg ? "GENI 1" : "GEN 1") + rest;
     }
+    if (line.rfind("NSESSION ", 0) == 0 || line.rfind("GEOMETRY", 0) == 0) {
+        const bool infer = line.rfind("NSESSION INFER ", 0) == 0;
+        if (infer) {
+            const BusyScope busy_scope("native infer");
+            const BusyClock busy(busy_s, busy_on, busy_from);
+            native_command(line);
+        } else {
+            native_command(line);
+        }
+        return Flow::next;
+    }
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     const BusyScope busy_scope("request");
