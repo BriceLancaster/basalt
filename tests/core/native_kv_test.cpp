@@ -84,6 +84,24 @@ int main() {
     reject(packed, other, image.running.size(), "layer carve mismatch is a size mismatch");
     reject(packed, image.identity, image.running.size() + 1, "running-state length mismatch is a size mismatch");
 
+    basalt::core::Json meta;
+    meta.type = basalt::core::Json::Type::Object;
+    basalt::core::Json kvs;
+    kvs.type = basalt::core::Json::Type::Object;
+    basalt::core::Json ctx;
+    ctx.type = basalt::core::Json::Type::Int;
+    ctx.u = 1048576;
+    kvs.members["qwen4exp.context_length"] = ctx;
+    meta.members["gguf_kv"] = kvs;
+    check(basalt::core::native_training_ctx(0, meta, "qwen4exp") == 1048576,
+          "training_ctx reads qwen4exp.context_length from pack metadata");
+    check(basalt::core::native_training_ctx(8192, meta, "qwen4exp") == 8192,
+          "training_ctx prefers the loaded descriptor when it is set");
+    basalt::core::Json empty;
+    empty.type = basalt::core::Json::Type::Object;
+    check(basalt::core::native_training_ctx(0, empty, "qwen4exp") == 0,
+          "training_ctx stays 0 when neither the descriptor nor metadata names a context");
+
     if (g_fail) {
         std::printf("%d check(s) failed\n", g_fail);
         return 1;
