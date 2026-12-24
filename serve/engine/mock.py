@@ -40,6 +40,8 @@ class MockEngine:
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
         self.last_prompt: list[int] = []
+        self.native_sessions: dict[str, dict] = {}
+        self._native_seq = 0
 
     def queue_depth(self) -> int:
         with self.cv:
@@ -109,3 +111,79 @@ class MockEngine:
             if self.delay:
                 time.sleep(self.delay)
             yield t
+
+    def native_geometry(self, model=None):
+        return {"arch": "mock", "training_ctx": self.max_context, "attention_layers": 1, "gdn_layers": 0,
+                "kv_heads": 1, "head_dim": 8, "kv_format": "int8", "kv_bytes_per_token": 16,
+                "running_bytes": 32, "weights_vram_bytes": 1024, "weights_ram_bytes": 2048}
+
+    def native_create(self, model, n_ctx):
+        self._native_seq += 1
+        sid = f"s{self._native_seq}"
+        n_ctx = int(n_ctx or self.max_context)
+        self.native_sessions[sid] = {"n_ctx": n_ctx, "ids": [], "fail": False}
+        return {"session_id": sid, "n_ctx": n_ctx, "kv_bytes": 0, "running_bytes": 32}
+
+    def native_drop(self, sid):
+        if sid not in self.native_sessions:
+            raise ValueError("unknown native session")
+        del self.native_sessions[sid]
+
+    def native_save(self, sid):
+        slot = self.native_sessions.get(sid)
+        if slot is None:
+            raise ValueError("unknown native session")
+        import json
+        payload = json.dumps({"ids": slot["ids"], "n_ctx": slot["n_ctx"]}).encode()
+        return b"BSLTKV01" + payload
+
+    def native_load(self, sid, blob: bytes):
+        slot = self.native_sessions.get(sid)
+        if slot is None:
+            raise ValueError("unknown native session")
+        if not blob.startswith(b"BSLTKV01") or len(blob) < 9:
+            raise ValueError("size mismatch: truncated")
+        import json
+        try:
+            data = json.loads(blob[8:])
+        except ValueError:
+            raise ValueError("size mismatch: truncated") from None
+        if data.get("n_ctx") != slot["n_ctx"]:
+            raise ValueError("size mismatch: n_ctx")
+        slot["ids"] = list(data.get("ids") or [])
+
+    def native_infer(self, sid, prompt, max_tokens, stop, temperature, tok=None):
+        slot = self.native_sessions.get(sid)
+        if slot is None:
+            raise ValueError("unknown native session")
+        tok = tok or self.tok
+        add = tok.encode(prompt, parse_special=True)
+        if not add:
+            raise ValueError("prompt tokenized to zero tokens")
+        if len(slot["ids"]) + len(add) + int(max_tokens) > slot["n_ctx"]:
+            raise ValueError("WINDOW_EXCEEDED: context overflow")
+        before = list(slot["ids"])
+        if prompt == "FAIL":
+            slot["ids"] = before
+            raise ValueError("infer failed")
+        slot["ids"].extend(add)
+        cancel = threading.Event()
+        out_ids = []
+        from serve.util.text import Detokenizer, StopMatcher
+        detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
+        text = ""
+        try:
+            for t in self._run(add, int(max_tokens), {"temperature": temperature}, cancel):
+                if t is None:
+                    continue
+                out_ids.append(t)
+                slot["ids"].append(t)
+                piece = detok.push(t)
+                text += stops.push(piece)
+                if stops.hit is not None:
+                    text += stops.hit
+                    break
+        except Exception:
+            slot["ids"] = before
+            raise
+        return {"text": text, "prompt_tokens": len(add), "completion_tokens": len(out_ids)}

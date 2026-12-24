@@ -12,6 +12,7 @@ from serve.engine import suspend
 from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
 from serve.util import vram
 from serve.engine.process_lines import request_err
+from serve.util.text import Detokenizer, StopMatcher
 
 
 _WAKE = object()
@@ -418,6 +419,153 @@ class EngineControl:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.isdigit() else v
                 return out
+
+    def _native_reply(self, command: str, timeout: float = 300.0) -> str:
+        run = self._run
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        q = run.native_q
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        self._send(command, target=(run.proc, run.wlock))
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the engine did not answer the native session command")
+            try:
+                line = q.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError("the engine did not answer the native session command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            return line.strip()
+
+    def native_geometry(self, model=None):
+        with self.native_lock:
+            line = self._native_reply("GEOMETRY")
+        if line.startswith("NSESSION ERR") or line.startswith("ERR"):
+            raise ValueError(line.split(" ", 2)[-1])
+        out = {}
+        for word in line.split()[1:]:
+            k, _, v = word.partition("=")
+            out[k] = int(v) if v.isdigit() else v
+        return out
+
+    def native_create(self, model, n_ctx):
+        sid = f"s{int(time.time() * 1000) % 100000000}{os.getpid() % 1000}"
+        with self.native_lock:
+            line = self._native_reply(f"NSESSION CREATE {sid} {int(n_ctx)}")
+        if "ERR" in line.split()[1:2] or line.startswith("NSESSION ERR") or line.startswith("ERR"):
+            raise ValueError(line.split("ERR", 1)[-1].strip())
+        facts = {}
+        for word in line.split()[3:]:
+            k, _, v = word.partition("=")
+            facts[k] = int(v) if v.isdigit() else v
+        return {"session_id": sid, "n_ctx": int(facts.get("n_ctx") or n_ctx),
+                "kv_bytes": int(facts.get("kv_bytes") or 0),
+                "running_bytes": int(facts.get("running_bytes") or 0)}
+
+    def native_drop(self, sid):
+        with self.native_lock:
+            line = self._native_reply(f"NSESSION DROP {sid}")
+        if "ERR" in line:
+            raise ValueError(line.split("ERR", 1)[-1].strip())
+
+    def native_save(self, sid) -> bytes:
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="basalt-ns-")
+        os.close(fd)
+        try:
+            with self.native_lock:
+                line = self._native_reply(f"NSESSION SAVE {sid} {path}")
+            if "ERR" in line:
+                raise ValueError(line.split("ERR", 1)[-1].strip())
+            with open(path, "rb") as f:
+                return f.read()
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def native_load(self, sid, blob: bytes):
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="basalt-ns-")
+        try:
+            os.write(fd, blob)
+        finally:
+            os.close(fd)
+        try:
+            with self.native_lock:
+                line = self._native_reply(f"NSESSION LOAD {sid} {path}")
+            if "ERR" in line or "size mismatch" in line:
+                raise ValueError(line.split("ERR", 1)[-1].strip() if "ERR" in line else line)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def native_infer(self, sid, prompt, max_tokens, stop, temperature, tok=None):
+        if tok is None:
+            raise ValueError("native infer needs the tokenizer")
+        ids = tok.encode(prompt, parse_special=True)
+        if not ids:
+            raise ValueError("prompt tokenized to zero tokens")
+        temp = 0 if temperature is None else temperature
+        cmd = f"NSESSION INFER {sid} {int(max_tokens)} temp={temp} " + " ".join(str(int(t)) for t in ids)
+        with self.native_lock:
+            return self._native_infer_run(cmd, ids, int(max_tokens), stop, tok)
+
+    def _native_infer_run(self, cmd, prompt_ids, max_tokens, stop, tok):
+        run = self._run
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        proc, wlock, lines = run.proc, run.wlock, run.lines
+        try:
+            with wlock:
+                proc.stdin.write(cmd + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            raise self._died() from None
+        detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
+        text, n, done = "", 0, False
+        try:
+            while True:
+                line = lines.get(timeout=300)
+                if line is None:
+                    raise EngineDied("the engine ended")
+                if line.startswith("T "):
+                    n += 1
+                    piece = detok.push(int(line[2:]))
+                    text += stops.push(piece)
+                    if stops.hit is not None:
+                        text += stops.hit
+                        try:
+                            with wlock:
+                                proc.stdin.write("STOP\n")
+                                proc.stdin.flush()
+                        except (OSError, ValueError, AttributeError):
+                            pass
+                    continue
+                if line.startswith("DONE"):
+                    done = True
+                    return {"text": text, "prompt_tokens": len(prompt_ids), "completion_tokens": n}
+                if line.startswith("ERR") or line.startswith("NSESSION ERR"):
+                    done = True
+                    raise ValueError(line.split(" ", 1)[-1])
+        finally:
+            if not done:
+                try:
+                    with wlock:
+                        proc.stdin.write("STOP\n")
+                        proc.stdin.flush()
+                except (OSError, ValueError, AttributeError):
+                    pass
 
     ENC_TIMEOUT_S = 300.0
 

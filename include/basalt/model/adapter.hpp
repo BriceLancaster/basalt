@@ -524,6 +524,11 @@ public:
     }
     /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
     virtual std::string info_words() const { return {}; }
+    /// Hybrid / attention geometry for `/v1/native/geometry`. Zeros mean the shared server fills what ModelDesc has.
+    struct NativeGeom {
+        int64_t attention_layers = 0, gdn_layers = 0, kv_heads = 0, head_dim = 0;
+    };
+    virtual NativeGeom native_geom() const { return {}; }
     /// The shared KV pool (core/kv_pool.hpp): a session that backs its per-position cells from one pool as its conversation
     /// grows reaches the whole context while the pool has room. Backs the cells of `positions` positions: Refused, with
     /// nothing changed, when the pool is short. A session whose caches are its own, sized at start, has them already.
