@@ -533,7 +533,7 @@ class EngineControl:
         except (OSError, ValueError, AttributeError):
             raise self._died() from None
         detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
-        text, n, done = "", 0, False
+        text, n, done, stop_sent = "", 0, False, False
         try:
             while True:
                 line = lines.get(timeout=300)
@@ -543,8 +543,9 @@ class EngineControl:
                     n += 1
                     piece = detok.push(int(line[2:]))
                     text += stops.push(piece)
-                    if stops.hit is not None:
+                    if stops.hit is not None and not stop_sent:
                         text += stops.hit
+                        stop_sent = True
                         try:
                             with wlock:
                                 proc.stdin.write("STOP\n")

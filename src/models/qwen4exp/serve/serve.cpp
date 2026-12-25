@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/native_kv.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
@@ -17,11 +18,12 @@ namespace {
 // before (the engine's own placement of every byte), so plan and attach have nothing left to do.
 class ServedModel final : public basalt::model::LoadedModel {
 public:
-    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers) {
+    ServedModel(int64_t n_vocab, int64_t n_embd, int64_t n_layers, int64_t context_length) {
         desc_.arch = "qwen4exp";
         desc_.n_vocab = n_vocab;
         desc_.n_embd = n_embd;
         desc_.n_layers = n_layers;
+        desc_.context_length = context_length;
     }
     const basalt::model::ModelDesc& desc() const override { return desc_; }
     basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
@@ -337,7 +339,9 @@ int Engine::serve() {
     const int n = std::max(o.batch, 1);
     slot_shared.set_slots(n);
     basalt::model::Started started;
-    started.model = std::make_unique<ServedModel>(n_vocab, g.n_embd, g.n_layers);
+    started.model = std::make_unique<ServedModel>(
+        n_vocab, g.n_embd, g.n_layers,
+        basalt::core::native_training_ctx(0, model_file.meta(), "qwen4exp"));
     for (int b = 0; b < n; ++b) started.sessions.push_back(std::make_unique<Session>(*this, b));
     const basalt::model::ModelAdapter* adapter = basalt::model::find_adapter("qwen4exp");
     if (adapter == nullptr) {

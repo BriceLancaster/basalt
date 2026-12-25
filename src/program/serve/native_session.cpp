@@ -130,10 +130,12 @@ void SessionRuntime::native_command(const std::string& cmd) {
         uint64_t vram = 0;
         for (const CardFacts& c : card_facts())
             if (c.expert_bytes > 0) vram += (uint64_t) c.expert_bytes;
+        const int64_t training = basalt::core::native_training_ctx(model_.desc().context_length, model_file.meta(),
+                                                                  model_.desc().arch);
         std::printf("GEOMETRY arch=%s training_ctx=%lld attention_layers=%lld gdn_layers=%lld kv_heads=%lld "
                     "head_dim=%lld kv_format=%s kv_bytes_per_token=%zu running_bytes=%zu weights_vram_bytes=%llu "
                     "weights_ram_bytes=%llu\n",
-                    model_.desc().arch.c_str(), (long long) model_.desc().context_length, (long long) attn,
+                    model_.desc().arch.c_str(), (long long) training, (long long) attn,
                     (long long) gdn, (long long) geom.kv_heads, (long long) geom.head_dim, native_kv_format(o).c_str(),
                     kv_one, session().running_bytes(), (unsigned long long) vram, (unsigned long long) pack);
         std::fflush(stdout);

@@ -1,11 +1,15 @@
 """Native session HTTP API: create, infer, save, load, drop, geometry, size mismatch, window overflow."""
 import json
+import queue
+import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve.engine.mock import MockEngine
+from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.service import Service
@@ -17,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class NativeApi(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
-        self.engine = MockEngine(tok, "hello</action>tail")
+        self.engine = MockEngine(tok, "hello\nUser:tail")
         self.httpd = serve(Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")),
                            port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -42,6 +46,7 @@ class NativeApi(unittest.TestCase):
         geo = json.loads(raw)
         self.assertEqual(geo["kv_bytes_per_token"], 16)
         self.assertGreater(geo["running_bytes"], 0)
+        self.assertGreater(geo["training_ctx"], 0)
 
         status, _, raw = self.call("POST", "/v1/native/sessions", {"model": "mock", "n_ctx": 256})
         self.assertEqual(status, 200)
@@ -50,11 +55,12 @@ class NativeApi(unittest.TestCase):
         self.assertEqual(created["n_ctx"], 256)
 
         status, _, raw = self.call("POST", f"/v1/native/sessions/{sid}/infer",
-                                   {"prompt": "ask", "max_tokens": 32, "stop": "</action>", "temperature": 0})
+                                   {"prompt": "ask", "max_tokens": 32, "stop": "\nUser:", "temperature": 0})
         self.assertEqual(status, 200)
         reply = json.loads(raw)
         self.assertIn("text", reply)
-        self.assertIn("</action>", reply["text"])
+        self.assertTrue(reply["text"].endswith("\nUser:"))
+        self.assertEqual(reply["text"].count("\nUser:"), 1)
         self.assertGreaterEqual(reply["prompt_tokens"], 1)
         self.assertGreaterEqual(reply["completion_tokens"], 1)
 
@@ -94,3 +100,27 @@ class NativeApi(unittest.TestCase):
                                    {"prompt": "ask", "max_tokens": 4})
         self.assertEqual(status, 200)
         self.assertIn("text", json.loads(raw))
+
+
+class NativeInferStop(unittest.TestCase):
+    """ProcessEngine native infer includes the stop string once, even if more tokens arrive before STOP lands."""
+
+    def test_stop_string_is_not_duplicated_when_tokens_follow(self):
+        tok = ByteTokenizer()
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        engine.ended = False
+        written = []
+        engine.alive = lambda: True
+        engine._died = lambda: RuntimeError("dead")
+        lines = queue.Queue()
+        stdin = SimpleNamespace(write=written.append, flush=lambda: None)
+        engine._run = SimpleNamespace(proc=SimpleNamespace(stdin=stdin), wlock=threading.Lock(), lines=lines)
+        for piece in ("hello", "\nUser:", "tail"):
+            for t in tok.encode(piece):
+                lines.put(f"T {t}")
+        lines.put("DONE 3 1 0 0 stop")
+        reply = engine._native_infer_run("NSESSION INFER s1 8 temp=0 1", [1], 8, "\nUser:", tok)
+        self.assertEqual(reply["text"], "hello\nUser:")
+        self.assertEqual(reply["text"].count("\nUser:"), 1)
+        self.assertEqual(reply["completion_tokens"],
+                         len(tok.encode("hello")) + len(tok.encode("\nUser:")) + len(tok.encode("tail")))

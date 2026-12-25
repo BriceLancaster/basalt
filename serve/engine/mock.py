@@ -171,7 +171,7 @@ class MockEngine:
         out_ids = []
         from serve.util.text import Detokenizer, StopMatcher
         detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
-        text = ""
+        text, stop_sent = "", False
         try:
             for t in self._run(add, int(max_tokens), {"temperature": temperature}, cancel):
                 if t is None:
@@ -180,9 +180,10 @@ class MockEngine:
                 slot["ids"].append(t)
                 piece = detok.push(t)
                 text += stops.push(piece)
-                if stops.hit is not None:
+                if stops.hit is not None and not stop_sent:
                     text += stops.hit
-                    break
+                    stop_sent = True
+                    # Keep reading the rest of the script, as the engine can emit more tokens before STOP lands.
         except Exception:
             slot["ids"] = before
             raise

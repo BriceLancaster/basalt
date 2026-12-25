@@ -5,6 +5,7 @@
 #pragma once
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -224,6 +225,35 @@ inline NativeKvImage native_kv_from_saved(const SavedConversation& saved, const 
     image.running.assign(saved.live.state_a.begin(), saved.live.state_a.end());
     image.kv = saved.kv;
     return image;
+}
+
+/// Training context from the loaded descriptor, else pack GGUF metadata.
+inline int64_t native_training_ctx(int64_t desc_ctx, const Json& meta, const std::string& arch) {
+    if (desc_ctx > 0) return desc_ctx;
+    const auto kv_it = meta.members.find("gguf_kv");
+    const Json* kvs = kv_it == meta.members.end() ? &meta : &kv_it->second;
+    auto take = [&](const std::string& key) -> int64_t {
+        const auto it = kvs->members.find(key);
+        if (it == kvs->members.end() || !it->second.is_number()) return 0;
+        const Json& v = it->second;
+        const int64_t n = v.type == Json::Type::Float ? (int64_t) v.f
+                         : v.neg ? (int64_t) (uint64_t(0) - v.u) : (int64_t) v.u;
+        return n > 0 ? n : 0;
+    };
+    if (!arch.empty()) {
+        if (const int64_t n = take(arch + ".context_length")) return n;
+        if (const int64_t n = take(arch + ".max_position_embeddings")) return n;
+    }
+    if (const int64_t n = take("context_length")) return n;
+    if (const int64_t n = take("max_position_embeddings")) return n;
+    for (const auto& [key, value] : kvs->members) {
+        if (key.size() >= 15 && key.compare(key.size() - 15, 15, ".context_length") == 0 && value.is_number()) {
+            const int64_t n = value.type == Json::Type::Float ? (int64_t) value.f
+                             : value.neg ? (int64_t) (uint64_t(0) - value.u) : (int64_t) value.u;
+            if (n > 0) return n;
+        }
+    }
+    return 0;
 }
 
 inline void native_kv_to_saved(const NativeKvImage& image, SavedConversation& saved) {
