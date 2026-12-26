@@ -39,6 +39,11 @@ bool native_read_file(const std::string& path, std::vector<uint8_t>& bytes, std:
     return true;
 }
 
+void reply_err(const std::string& e) {
+    std::printf("NSESSION ERR %s\n", e.c_str());
+    std::fflush(stdout);
+}
+
 std::string native_kv_format(const basalt::program::CommonOptions& o) {
     return o.kv.empty() ? std::string("default") : o.kv;
 }
@@ -55,70 +60,181 @@ basalt::core::NativeKvIdentity SessionRuntime::native_identity(int64_t n_ctx) co
     return id;
 }
 
-int SessionRuntime::native_free_slot() const {
-    std::vector<char> used(sessions_.size(), 0);
-    for (const auto& [_, s] : native_) used[(size_t) s.slot] = 1;
-    for (size_t i = 0; i < used.size(); ++i)
-        if (!used[i]) return (int) i;
-    return -1;
+/// Slot `slot` for a native session about to write its cells: an idle chat there leaves for the tiers that take it, as
+/// when the pool is short, and nothing goes on naming the cells as the chat's.
+void SessionRuntime::native_claim_slot(int slot) {
+    if ((size_t) slot < bs.size() && bs[(size_t) slot].cached) {
+        bs[(size_t) slot].end_partial();
+        pool_park(slot, false);
+    } else if (slot == 0 && live_ok && !live.empty()) {
+        pool_park(-1, false);
+    }
+    if (slot == 0 && (!live.empty() || !checks.empty())) clear_solo_book();
 }
 
-bool SessionRuntime::native_bind(const std::string& id, std::string& e) {
-    auto it = native_.find(id);
-    if (it == native_.end()) { e = "unknown native session"; return false; }
-    set_active(it->second.slot);
-    live = it->second.ids;
-    live_imgs.clear();
-    live_ok = !live.empty();
-    checks.clear();
+/// Slot `slot`'s cells are about to go to a chat, or back to the pool: the native session they hold leaves with a copy of
+/// its state while RAM admits one. Its next reply or save uses the copy; without one the reply reads its tokens again.
+void SessionRuntime::native_leave_cells(int slot) {
+    NativeSession* s = native_.holder(slot);
+    if (s == nullptr) return;
+    ckd_finish();   // a turn checkpoint's state may still be on its way to the host
+    const auto t0 = Clock::now();
+    basalt::model::ModelSession& cells = *sessions_[(size_t) slot];
+    const size_t need = cells.running_bytes() + cells.cells_bytes((int64_t) s->ids.size()) + s->ids.size() * sizeof(int32_t);
+    std::optional<basalt::core::SavedConversation> copy;
+    std::string why = "RAM is short";
+    if (capture_admit(need, guard_park_floor())) {
+        copy.emplace();
+        if (!native_capture(*s, *copy, why)) copy.reset();
+    }
+    if (copy)
+        basalt::log::info("basalt serve", "slot %d's native session of %zu tokens left its cells for RAM (%.0f MiB) in %.0f ms",
+                          slot, s->ids.size(), (double) copy->bytes() / 1048576.0,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    else
+        basalt::log::warn("basalt serve", "slot %d's native session of %zu tokens lost its cells (%s): its next reply reads "
+                          "them again", slot, s->ids.size(), why.c_str());
+    s->leave(std::move(copy));
+}
+
+/// A native session in another slot than `keep` gives its cells back, for a request no idle chat could make room for.
+bool SessionRuntime::native_give_room(int keep) {
+    const NativeSession* s = native_.holder_beside(keep);
+    if (s == nullptr || s->slot == native_slot_) return false;
+    const int slot = s->slot;
+    native_leave_cells(slot);
+    sessions_[(size_t) slot]->kv_trim(0);
+    sessions_[(size_t) slot]->trim_kv(0);
     return true;
 }
 
-bool SessionRuntime::native_capture(NativeSession& s, basalt::core::SavedConversation& image, std::string& e) {
+bool SessionRuntime::native_capture(const NativeSession& s, basalt::core::SavedConversation& image, std::string& e) {
+    const int active = active_;
     set_active(s.slot);
-    live = s.ids;
-    live_imgs.clear();
-    const std::vector<ConvCheckpoint> none;
-    if (s.ids.empty()) {
-        image = {};
-        image.layer_lo = 0;
-        image.layer_hi = model_.desc().n_layers;
-        return true;
-    }
-    if (!capture(image, s.ids, {}, none, true, e, nullptr, false)) return false;
+    const bool ok = s.ids.empty() || capture(image, s.ids, {}, {}, true, e);
+    set_active(active);
     image.layer_lo = 0;
     image.layer_hi = model_.desc().n_layers;
+    return ok;
+}
+
+/// `image` into the session's own slot, which native_claim_slot emptied. A failure leaves its tokens as they were and its
+/// cells to no one.
+bool SessionRuntime::native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e) {
+    s.in_cells = false;
+    const int64_t positions = (int64_t) image.live.ids.size();
+    if (positions == 0) {
+        s.enter({});
+        return true;
+    }
+    const int active = active_;
+    set_active(s.slot);
+    if (!running_state_fits(positions, image.live.state_a.size())) {
+        e = std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length";
+        set_active(active);
+        return false;
+    }
+    basalt::model::Result r = pool_back(s.slot, positions, s.slot != 0);
+    if (r.ok()) r = session().restore_cells(image.kv, positions);
+    if (r.ok()) r = restore_running_from(image.live.state_a, positions);
+    if (r.ok()) r = session().set_history(image.live.ids.data(), positions);
+    set_active(active);
+    if (!r.ok()) { e = r.message; return false; }
+    s.enter(image.live.ids);
     return true;
 }
 
-bool SessionRuntime::native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e) {
-    set_active(s.slot);
-    const int64_t positions = (int64_t) image.live.ids.size();
-    if (positions == 0) {
-        s.ids.clear();
+/// The request in `line` in the session's slot, as the solo session's or as an SGEN's; `tokens` gets what the slot's cells
+/// hold after it. The books it ran on are emptied: the cells are the native session's, not an idle chat's.
+Flow SessionRuntime::native_request(const NativeSession& s, std::vector<int32_t>& tokens) {
+    std::vector<int32_t> held = s.in_cells ? s.ids : std::vector<int32_t>{};
+    native_infer_ = true;
+    native_slot_ = s.slot;
+    if (s.slot > 0) {
+        BSlot& sl = bs[(size_t) s.slot];
+        sl.cached = !held.empty();
+        sl.cvec = cvec_cached;
+        sl.ids = std::move(held);
+        sl.imgs.clear();
+        sl.checks.clear();
+        solo_slot = s.slot;
+    } else {
+        live = std::move(held);
+        live_ok = !live.empty();
+        live_imgs.clear();
+        checks.clear();
+    }
+    const Flow flow = run_request();
+    ckd_finish();   // a checkpoint save may still be landing in the chain cleared below
+    if (s.slot > 0) {
+        BSlot& sl = bs[(size_t) s.slot];
+        tokens = std::move(sl.ids);
+        sl.cached = false;
+        sl.ids.clear();
+        sl.imgs.clear();
+        sl.checks.clear();
+        solo_slot = -1;
+    } else {
+        tokens = std::move(live);
+    }
+    if (s.slot == 0 || flow == Flow::error) {   // an error leaves the slot's request before the solo book is back
         live.clear();
+        live_imgs.clear();
         live_ok = false;
-        return true;
+        checks.clear();
     }
-    if (!running_state_fits(positions, image.live.state_a.size())) {
-        e = std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length";
-        return false;
+    set_active(0);
+    native_infer_ = false;
+    native_slot_ = -1;
+    return flow;
+}
+
+void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::string& rest) {
+    std::string keys;
+    std::vector<int32_t> add;
+    {
+        std::string tok;
+        std::istringstream in(rest);
+        while (in >> tok) {
+            if (tok.find('=') != std::string::npos) keys += " " + tok;
+            else add.push_back((int32_t) std::strtol(tok.c_str(), nullptr, 10));
+        }
     }
-    basalt::model::Result r = session().restore_cells(image.kv, positions);
-    if (r.ok()) r = restore_running_from(image.live.state_a, positions);
-    if (r.ok()) r = session().set_history(image.live.ids.data(), positions);
-    if (!r.ok()) { e = r.message; return false; }
-    s.ids = image.live.ids;
-    live = s.ids;
-    live_ok = true;
-    return true;
+    if (add.empty()) { reply_err("empty prompt"); return; }
+    const size_t prompt = s.ids.size() + add.size();
+    if ((int64_t) prompt + max_new > std::min<int64_t>(s.n_ctx, o.max_context)) {
+        std::printf("ERR WINDOW_EXCEEDED context_overflow prompt=%zu max_new=%lld context=%lld: WINDOW_EXCEEDED\n",
+                    prompt, (long long) max_new, (long long) s.n_ctx);
+        std::fflush(stdout);
+        return;
+    }
+    std::string e;
+    native_claim_slot(s.slot);
+    std::optional<basalt::core::SavedConversation> before;   // the state a failed reply goes back to
+    if (s.in_cells) {
+        before.emplace();
+        if (!native_capture(s, *before, e)) { reply_err(e); return; }
+    } else if (s.image) {
+        before = std::move(s.image);
+        s.image.reset();
+        if (!native_restore(s, *before, e))
+            basalt::log::warn("basalt serve", "slot %d's native session could not come back from RAM (%s): its %zu tokens are "
+                              "read again", s.slot, e.c_str(), s.ids.size());
+    }
+    line = "GEN " + std::to_string(max_new) + keys;
+    for (const int32_t t : s.ids) line += " " + std::to_string(t);
+    for (const int32_t t : add) line += " " + std::to_string(t);
+    std::vector<int32_t> tokens;
+    const Flow flow = native_request(s, tokens);
+    if (flow != Flow::error && tokens.size() >= prompt) {
+        s.enter(std::move(tokens));
+        return;
+    }
+    s.leave(std::nullopt);
+    if (before && !native_restore(s, *before, e)) s.leave(std::move(before));
 }
 
 void SessionRuntime::native_command(const std::string& cmd) {
-    auto reply_err = [](const std::string& e) {
-        std::printf("NSESSION ERR %s\n", e.c_str());
-        std::fflush(stdout);
-    };
     if (cmd.rfind("GEOMETRY", 0) == 0) {
         const auto geom = session().native_geom();
         const int64_t attn = geom.attention_layers > 0 ? geom.attention_layers : model_.desc().n_layers;
@@ -151,26 +267,20 @@ void SessionRuntime::native_command(const std::string& cmd) {
         in >> n_ctx;
         if (id.empty() || n_ctx < 1) { reply_err("NSESSION CREATE <id> <n_ctx>"); return; }
         if (n_ctx > o.max_context) { reply_err("WINDOW_EXCEEDED: n_ctx exceeds the engine context"); return; }
-        if (native_.count(id)) { reply_err("native session already exists"); return; }
-        const int slot = native_free_slot();
+        if (native_.find(id) != nullptr) { reply_err("native session already exists"); return; }
+        const int slot = native_.free_slot(sessions_.size());
         if (slot < 0) { reply_err("no free native slot"); return; }
-        NativeSession s;
-        s.slot = slot;
-        s.n_ctx = n_ctx;
-        native_[id] = s;
-        set_active(slot);
-        live.clear();
-        live_ok = false;
+        native_.add(id, slot, n_ctx);
         std::printf("NSESSION OK CREATE %s n_ctx=%lld kv_bytes=0 running_bytes=%zu\n", id.c_str(), (long long) n_ctx,
-                    session().running_bytes());
+                    sessions_[(size_t) slot]->running_bytes());
         std::fflush(stdout);
         return;
     }
-    auto it = native_.find(id);
-    if (it == native_.end()) { reply_err("unknown native session"); return; }
-    NativeSession& s = it->second;
+    NativeSession* const found = native_.find(id);
+    if (found == nullptr) { reply_err("unknown native session"); return; }
+    NativeSession& s = *found;
     if (op == "DROP") {
-        native_.erase(it);
+        native_.drop(id);
         std::printf("NSESSION OK DROP %s\n", id.c_str());
         std::fflush(stdout);
         return;
@@ -179,10 +289,14 @@ void SessionRuntime::native_command(const std::string& cmd) {
         std::string path;
         in >> path;
         if (path.empty()) { reply_err("NSESSION SAVE <id> <path>"); return; }
+        if (!s.has_state()) {
+            reply_err("a chat took the session's cells and RAM kept no copy; its next reply reads its tokens again");
+            return;
+        }
         basalt::core::SavedConversation image;
-        if (!native_capture(s, image, e)) { reply_err(e); return; }
+        if (!s.image && !native_capture(s, image, e)) { reply_err(e); return; }
         const auto packed = basalt::core::native_kv_pack(
-            basalt::core::native_kv_from_saved(image, native_identity(s.n_ctx)));
+            basalt::core::native_kv_from_saved(s.image ? *s.image : image, native_identity(s.n_ctx)));
         if (!native_write_file(path, packed, e)) { reply_err(e); return; }
         std::printf("NSESSION OK SAVE %s bytes=%zu\n", id.c_str(), packed.size());
         std::fflush(stdout);
@@ -202,10 +316,10 @@ void SessionRuntime::native_command(const std::string& cmd) {
             return;
         }
         if (!peek.ids.empty()) {
-            size_t running_want = session().running_bytes();
+            basalt::model::ModelSession& cells = *sessions_[(size_t) s.slot];
+            size_t running_want = cells.running_bytes();
             basalt::core::RunningState rs;
-            set_active(s.slot);
-            if (session().running_state((int64_t) peek.ids.size(), false, rs).ok()) running_want = rs.bytes();
+            if (cells.running_state((int64_t) peek.ids.size(), false, rs).ok()) running_want = rs.bytes();
             if (peek.running.size() != running_want) {
                 reply_err(std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length");
                 return;
@@ -213,6 +327,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
         }
         basalt::core::SavedConversation saved;
         basalt::core::native_kv_to_saved(peek, saved);
+        native_claim_slot(s.slot);
         if (!native_restore(s, saved, e)) {
             if (e.find(basalt::core::kNativeKvSizeMismatch) == std::string::npos)
                 e = std::string(basalt::core::kNativeKvSizeMismatch) + ": " + e;
@@ -229,49 +344,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
         std::string rest;
         std::getline(in, rest);
         if (max_new < 1) { reply_err("NSESSION INFER <id> <max_new> [k=v ...] <ids>"); return; }
-        std::vector<int32_t> add;
-        {
-            std::string tok;
-            std::istringstream ids_in(rest);
-            while (ids_in >> tok) {
-                if (tok.find('=') != std::string::npos) continue;
-                add.push_back((int32_t) std::strtol(tok.c_str(), nullptr, 10));
-            }
-        }
-        if (add.empty()) { reply_err("empty prompt"); return; }
-        const int64_t need = (int64_t) s.ids.size() + (int64_t) add.size() + max_new;
-        if (need > s.n_ctx || need > o.max_context) {
-            std::printf("ERR WINDOW_EXCEEDED context_overflow prompt=%zu max_new=%lld context=%lld: WINDOW_EXCEEDED\n",
-                        s.ids.size() + add.size(), max_new, (long long) s.n_ctx);
-            std::fflush(stdout);
-            return;
-        }
-        basalt::core::SavedConversation rollback;
-        const bool had = !s.ids.empty();
-        if (had && !native_capture(s, rollback, e)) { reply_err(e); return; }
-        if (!native_bind(id, e)) { reply_err(e); return; }
-        native_infer_ = true;
-        std::string gen = "GEN " + std::to_string(max_new);
-        // sampling keys from the INFER line, then the continuation ids: live tokens followed by the new prompt
-        {
-            std::istringstream keys(rest);
-            std::string tok;
-            while (keys >> tok)
-                if (tok.find('=') != std::string::npos) gen += " " + tok;
-        }
-        for (int32_t t : s.ids) gen += " " + std::to_string(t);
-        for (int32_t t : add) gen += " " + std::to_string(t);
-        line = gen;
-        const Flow flow = run_request();
-        native_infer_ = false;
-        const bool failed = flow == Flow::error || live.size() < s.ids.size() + add.size();
-        if (failed) {
-            std::string re;
-            if (had) native_restore(s, rollback, re);
-            else { s.ids.clear(); live.clear(); live_ok = false; }
-        } else {
-            s.ids = live;
-        }
+        native_infer(s, max_new, rest);
         return;
     }
     reply_err("expected NSESSION CREATE/DROP/INFER/SAVE/LOAD");

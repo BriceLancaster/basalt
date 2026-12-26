@@ -84,7 +84,7 @@ std::vector<std::pair<double, int>> SessionRuntime::idle_slots(int exclude_sessi
                                           : !solo_busy && live_ok && !live.empty();
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (b == 0 && slot0_solo() && !sl.cached && (solo || solo_busy)) continue;
+        if (native_holds(b) || (b == 0 && slot0_solo() && !sl.cached && (solo || solo_busy))) continue;
         if (!sl.active && !sl.partial && b != park_keep && holds(b, sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);
     }
@@ -278,7 +278,10 @@ void SessionRuntime::park_idle_for(int exclude_session, int64_t kv_need) {
                 break;
             }
         }
-        if (!parked) break;
+        if (!parked) {
+            if (!native_give_room(exclude_session)) break;
+            kv_ceiling_note();
+        }
     }
 }
 

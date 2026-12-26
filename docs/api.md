@@ -49,6 +49,8 @@ check that both pages still render.
   geometry. A restore rejection is HTTP 409 with `size mismatch`. A context overflow includes `WINDOW_EXCEEDED`.
   Creating, continuing, exporting and importing a session wait in line with the chats, until the engine runs nothing
   else; a client that leaves while it waits gives up its place.
+  A chat may run in a session's slot in between. The engine then keeps the session's state in RAM and continues or
+  exports from there. With RAM short the next `infer` reads the session's tokens again, and an export before it fails.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.
