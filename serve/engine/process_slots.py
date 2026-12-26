@@ -1,11 +1,12 @@
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineError
+from serve.engine.errors import ClientGone, EngineDied, EngineError
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -254,6 +255,54 @@ class EngineSlots:
             self.admitting = max(0, getattr(self, "admitting", 0) - 1)
             self.slot_cv.notify_all()
         self.ctl.release()
+
+    def _hold_control(self, cancel, plen: int) -> bool:
+        """_take_control for a caller that sends no heartbeats."""
+        turn = self._take_control(cancel, plen)
+        while True:
+            try:
+                next(turn)
+            except StopIteration as end:
+                return end.value
+
+    @contextlib.contextmanager
+    def native_turn(self, cancel):
+        """The whole engine for one native session command, which uses the sessions the slots decode in: it takes its
+        place in the line for a slot, claims them all once none is busy, then the control lines. It waits for the slots
+        without the control lines, which a read that gave way needs to end. ClientGone when cancelled."""
+        with self.slot_cv:
+            ticket = self.admission.join()
+            try:
+                while any(self.slot_busy) or not self.admission.may_go(ticket):
+                    if not self.alive():
+                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                    if cancel.is_set():
+                        raise ClientGone
+                    self.slot_cv.wait(timeout=0.5)
+                gen = self.gen
+                self.slot_busy[:] = [True] * self.batch
+                self.slot_thread[:] = [None] * self.batch
+            finally:
+                self.admission.leave(ticket)
+                self.slot_cv.notify_all()
+        try:
+            if not self._hold_control(cancel, 1):
+                raise ClientGone
+            try:
+                if cancel.is_set():
+                    raise ClientGone
+                if self.gen != gen:
+                    raise EngineDied("the engine restarted while this request waited; it was not sent")
+                yield
+            finally:
+                self._release_control()
+        finally:
+            with self.slot_cv:
+                if self.gen == gen:
+                    for b in range(self.batch):     # what a held prompt was told of the slots is stale
+                        self._hold(b, self.slot_held[b], cancelled=self.slot_cancelled[b])
+                    self.slot_busy[:] = [False] * self.batch
+                self.slot_cv.notify_all()
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed

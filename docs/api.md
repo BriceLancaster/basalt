@@ -47,6 +47,8 @@ check that both pages still render.
   that session from its own tokens, without the conversation cache. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
   geometry. A restore rejection is HTTP 409 with `size mismatch`. A context overflow includes `WINDOW_EXCEEDED`.
+  Creating, continuing, exporting and importing a session wait in line with the chats, until the engine runs nothing
+  else; a client that leaves while it waits gives up its place.
 
 `serve/tests/test_openapi.py` holds the routes the document must name, so a route added without a word in the
 document fails a test.

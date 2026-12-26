@@ -1,9 +1,10 @@
 """Native session routes: pager-owned KV export and import under /v1/native."""
 from __future__ import annotations
 
+import contextlib
 from urllib.parse import parse_qs, urlsplit
 
-from serve.engine.errors import EngineDied, EngineError
+from serve.engine.errors import ClientGone, EngineDied, EngineError
 from serve.handler_body import BadBody
 from serve.prompt import ContextOverflow
 
@@ -76,7 +77,8 @@ class NativeRoutes:
                 return self._json(200, self._native_engine(model).native_geometry(model))
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "state":
-                blob = self._native_engine().native_save(parts[4])
+                with self._native_turn() as engine:
+                    blob = engine.native_save(parts[4])
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(blob)))
@@ -84,6 +86,8 @@ class NativeRoutes:
                 self.wfile.write(blob)
                 return
             self._json(404, {"error": {"message": "not found"}})
+        except ClientGone:                               # it left while queued
+            pass
         except NativeError as e:
             self._native_fail(e)
         except EngineDied as e:
@@ -98,11 +102,15 @@ class NativeRoutes:
                 n_ctx = req.get("n_ctx", 8192)
                 if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx < 1:
                     raise NativeError(400, "n_ctx: a positive integer")
-                return self._json(200, self._native_engine(model).native_create(model, n_ctx))
+                with self._native_turn(model) as engine:
+                    created = engine.native_create(model, n_ctx)
+                return self._json(200, created)
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "infer":
                 return self._json(200, self._native_infer(parts[4], req))
             self._json(404, {"error": {"message": "not found"}})
+        except ClientGone:                               # it left while queued
+            pass
         except NativeError as e:
             self._native_fail(e)
         except (ContextOverflow, ValueError, EngineError) as e:
@@ -130,9 +138,12 @@ class NativeRoutes:
             msg = f"{SIZE_MISMATCH}: truncated" if e.status in (400, 413) else str(e)
             return self._json(409 if SIZE_MISMATCH in msg else e.status, {"error": {"message": msg}})
         try:
-            self._native_engine().native_load(sid, body)
+            with self._native_turn() as engine:
+                engine.native_load(sid, body)
             self.send_response(204)
             self.end_headers()
+        except ClientGone:                               # it left while queued
+            pass
         except NativeError as e:
             self._native_fail(e)
         except ValueError as e:
@@ -173,8 +184,18 @@ class NativeRoutes:
         if stop is not None and not isinstance(stop, str):
             raise NativeError(400, "stop: a string, or omitted")
         temperature = req.get("temperature", 0)
-        svc = self._native_service()
-        return self._native_engine().native_infer(sid, prompt, max_tokens, stop, temperature, tok=svc.tok)
+        with self._native_turn() as engine:
+            return engine.native_infer(sid, prompt, max_tokens, stop, temperature, tok=self.svc.tok)
+
+    @contextlib.contextmanager
+    def _native_turn(self, model=None):
+        """The engine to this command, in line with the chats; ClientGone when its client leaves while it waits."""
+        engine = self._native_engine(model)
+        try:
+            with self.svc.native_turn(self._client_cancel()):
+                yield engine
+        finally:
+            self.watch_done.set()
 
     def _native_service(self, model=None):
         router = getattr(self.server, "router", None)
