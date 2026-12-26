@@ -365,6 +365,13 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             return r;
         }
     }
+    while (native_give_room(b)) {
+        r = s.kv_back(positions);
+        if (r.status != basalt::model::Status::Refused) {
+            if (r.ok()) s.kv_room_take();
+            return r;
+        }
+    }
     return r;
 }
 

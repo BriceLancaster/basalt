@@ -573,7 +573,7 @@ void Runtime::drop_slot(int b) {
 void Runtime::release_unheld_slots() {
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
+        if (sl.active || sl.cached || native_holds(b) || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
         drop_slot(b);
     }
 }

@@ -218,6 +218,7 @@ Flow SessionRequest::decode() {
 }
 
 Flow SessionRequest::make_room() {
+    if (!runtime_.native_infer_) rt_.native_leave_cells(rt_.active_slot());   // from here on the cells are this request's
     const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
     runtime_.park_keep = slot_source;
     rt_.park_idle_for(rt_.active_slot(), kv_need);

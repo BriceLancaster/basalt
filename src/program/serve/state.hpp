@@ -161,6 +161,8 @@ public:
         (void) cmd;
     }
     bool native_infer_ = false;   ///< this request continues a native session and skips the conversation cache
+    /// Whether slot `b`'s cells hold a native session: nothing else keeps them, so no idle pass may take them.
+    virtual bool native_holds(int) const { return false; }
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check

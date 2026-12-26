@@ -1,0 +1,329 @@
+// tests/program/native_session_test.cpp - a native session and direct chats in one slot (CPU only): the model stands in
+// for a real one by picking each token from every token its cells hold, so a reply from the wrong cells differs. A
+// session's replies and its saved image must be the same with and without chats in between.
+#include "session_runtime.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt::program::serve;
+using basalt::core::ConversationKv;
+using basalt::model::Result;
+using basalt::model::Status;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                                         \
+    do {                                                                                 \
+        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+    } while (0)
+
+constexpr int64_t kPage = 64;   // positions backed at once
+int64_t pages(int64_t positions) { return (positions + kPage - 1) / kPage * kPage; }
+
+struct Pool {
+    int64_t room = 1 << 20;   // positions
+    int64_t read = 0;         // tokens the sessions were fed
+    bool fail_decode = false;
+};
+
+/// The cells hold tokens; the running state is a hash of the tokens before its position.
+struct TokenSession final : basalt::model::ModelSession {
+    Pool& pool;
+    std::vector<int32_t> cells;
+    int64_t backed = 0, at = 0;
+    uint64_t state = 0;
+
+    explicit TokenSession(Pool& p) : pool(p) {}
+
+    Result feed(const int32_t* tokens, int n, int64_t pos) {
+        if (pos == 0) { at = 0; state = 1; }
+        if (pos != at) return {Status::Error, "the running state is at another position"};
+        if (pos + n > backed) return {Status::Error, "cells past the backed ones"};
+        cells.resize((size_t) pos);
+        cells.insert(cells.end(), tokens, tokens + n);
+        for (int i = 0; i < n; ++i) state = state * 1000003 + (uint64_t) tokens[i] + 7;
+        at = pos + n;
+        pool.read += n;
+        return {};
+    }
+    int32_t pick() const {
+        uint64_t h = state;
+        for (const int32_t t : cells) h = h * 31 + (uint64_t) t;
+        return (int32_t) (h % 900) + 50;
+    }
+    Result decode_window(const basalt::model::DecodeRequest& r) override {
+        if (pool.fail_decode) return {Status::Refused, "the window is refused"};
+        for (int i = 0; i < r.n_tokens; ++i) {
+            if (Result f = feed(r.tokens + i, 1, r.pos + i); !f.ok()) return f;
+            if (r.row_tokens) r.row_tokens[i] = pick();
+        }
+        if (r.next_token) *r.next_token = pick();
+        return {};
+    }
+    Result prefill_chunk(const basalt::model::PrefillRequest& r) override { return feed(r.tokens, r.n_tokens, r.pos); }
+
+    Result set_logit_bias(const float*) override { return {}; }
+    size_t running_bytes() const override { return sizeof state; }
+    Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override {
+        if (save && pos != at) return {Status::Error, "no running state at this position"};
+        s.head.resize(sizeof state);
+        std::memcpy(s.head.data(), &state, sizeof state);
+        return {};
+    }
+    Result running_restored(int64_t pos, const uint8_t* head) override {
+        std::memcpy(&state, head, sizeof state);
+        at = pos;
+        return {};
+    }
+    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * sizeof(int32_t); }
+    Result save_cells(std::vector<ConversationKv>& kv, int64_t positions) override {
+        if (positions > backed) return {Status::Error, "cells to copy past the backed ones"};
+        kv.assign(1, {});
+        kv[0].cells = positions;
+        kv[0].page_size = 1;
+        kv[0].k.resize(cells_bytes(positions));
+        std::vector<int32_t> all = cells;
+        all.resize((size_t) positions, -1);
+        kv[0].k.visit(0, cells_bytes(positions), [&](uint8_t* p, size_t n, size_t from) {
+            std::memcpy(p, (const uint8_t*) all.data() + from, n);
+            return true;
+        });
+        return {};
+    }
+    Result restore_cells(const std::vector<ConversationKv>& kv, int64_t positions) override {
+        if (Result r = kv_back(positions); !r.ok()) return r;
+        cells.resize((size_t) positions);
+        if (!kv.at(0).k.read(cells.data(), 0, cells_bytes(positions))) return {Status::Error, "a short image"};
+        return {};
+    }
+    Result kv_back(int64_t positions) override {
+        const int64_t more = pages(positions) - backed;
+        if (more <= 0) return {};
+        if (more > pool.room) return {Status::Refused, "the pool is short"};
+        pool.room -= more;
+        backed += more;
+        return {};
+    }
+    void kv_trim(int64_t positions) override {
+        const int64_t less = backed - pages(positions);
+        if (less <= 0) return;
+        pool.room += less;
+        backed -= less;
+        if ((int64_t) cells.size() > backed) cells.resize((size_t) backed);
+    }
+};
+
+struct TokenModel final : basalt::model::LoadedModel {
+    basalt::model::ModelDesc d{};
+    TokenModel() { d.arch = "test"; d.n_layers = 1; d.n_vocab = 1000; }
+    const basalt::model::ModelDesc& desc() const override { return d; }
+    Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
+                std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
+    Result attach(const basalt::model::LoadRequest&, std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
+        return {};
+    }
+};
+
+struct Engine {
+    basalt::program::CommonOptions opts;
+    basalt::core::ModelFile file;
+    std::string err;
+    basalt::model::Started started;
+    Pool pool;
+    std::unique_ptr<SessionRuntime> rt;
+
+    explicit Engine(int slots, int64_t room = 1 << 20) {
+        pool.room = room;
+        opts.batch = slots;
+        opts.max_context = 4096;
+        started.model = std::make_unique<TokenModel>();
+        for (int b = 0; b < std::max(slots, 1); ++b) started.sessions.push_back(std::make_unique<TokenSession>(pool));
+        rt = std::make_unique<SessionRuntime>(opts, file, err, started);
+        CHECK(rt->init_before_input() == 0);
+    }
+    TokenSession& cells(int slot) { return static_cast<TokenSession&>(rt->slot_session(slot)); }
+
+    void native(const std::string& cmd) {
+        rt->admit_slot = rt->solo_slot = -1;
+        rt->native_command("NSESSION " + cmd);
+        CHECK(rt->active_slot() == 0);
+    }
+    /// A direct chat of `n` tokens from `first` on, in a slot of its own above slot 0.
+    void chat(int slot, int first, int n) {
+        rt->admit_slot = -1;
+        rt->solo_slot = slot > 0 ? slot : -1;
+        rt->line = "GEN 4" + words(first, n);
+        CHECK(rt->run_request() != Flow::error);
+        rt->solo_slot = -1;
+    }
+    static std::string words(int first, int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i) s += " " + std::to_string(first + i % 40);
+        return s;
+    }
+    std::vector<int32_t> ids(const std::string& id) { return rt->native_.find(id)->ids; }
+
+    /// The tokens a save says it holds, checked against the cells and the state saved with them.
+    std::vector<int32_t> saved(const std::string& id) {
+        const std::string path = (std::filesystem::temp_directory_path() / "basalt_native_session_test.kv").string();
+        std::filesystem::remove(path);
+        native("SAVE " + id + " " + path);
+        std::ifstream in(path, std::ios::binary);
+        const std::vector<char> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        std::filesystem::remove(path);
+        basalt::core::NativeKvImage image;
+        std::string e;
+        if (!basalt::core::native_kv_unpack((const uint8_t*) raw.data(), raw.size(),
+                                            rt->native_identity(rt->native_.find(id)->n_ctx), 0, image, e)) return {};
+        TokenSession fresh(pool);
+        fresh.backed = 1 << 20;
+        CHECK(fresh.feed(image.ids.data(), (int) image.ids.size(), 0).ok());
+        std::vector<int32_t> cells(image.ids.size());
+        CHECK(image.kv.size() == 1 && image.kv[0].k.read(cells.data(), 0, cells.size() * sizeof(int32_t)) && cells == image.ids);
+        CHECK(image.running.size() == sizeof fresh.state && std::memcmp(image.running.data(), &fresh.state, sizeof fresh.state) == 0);
+        return image.ids;
+    }
+};
+
+const std::string kFirst = "INFER a 8" + Engine::words(100, 200);
+const std::string kSecond = "INFER a 8" + Engine::words(300, 20);
+
+/// The session's tokens after two replies with nothing in between.
+std::vector<int32_t> undisturbed() {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    g.native(kSecond);
+    return g.ids("a");
+}
+
+void test_replies_are_the_same_after_a_chat(int slots, int chat_tokens) {
+    Engine g(slots);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    CHECK(first.size() >= 207);
+    g.chat(0, 500, chat_tokens);
+    CHECK(!g.rt->native_.holds(0));
+    CHECK(g.saved("a") == first);
+    const int64_t before = g.pool.read;
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+    CHECK(g.pool.read - before < 60);   // the session's tokens came back from RAM
+    CHECK(g.saved("a") == g.ids("a"));
+}
+
+void test_a_chat_goes_on_after_a_reply() {
+    Engine g(1);
+    g.chat(0, 500, 300);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    CHECK(g.rt->native_.holds(0));
+    const int64_t before = g.pool.read;
+    g.chat(0, 500, 320);
+    CHECK(g.pool.read - before < 330);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+}
+
+void test_tokens_are_read_again_without_a_copy() {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    g.chat(0, 500, 30);
+    g.rt->native_.find("a")->leave(std::nullopt);   // as when RAM took no copy
+    CHECK(g.saved("a").empty());
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+    CHECK(g.saved("a") == g.ids("a"));
+}
+
+void test_a_load_ends_the_chat_in_its_slot() {
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_native_session_load.kv").string();
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    g.native("SAVE a " + path);
+    g.native("DROP a");
+    g.chat(0, 500, 300);
+    g.native("CREATE a 2048");
+    g.native("LOAD a " + path);
+    std::filesystem::remove(path);
+    CHECK(g.ids("a") == first);
+    CHECK(!g.rt->bs[0].cached && !g.rt->live_ok);
+    g.chat(0, 500, 320);   // must not go on from the session's cells
+    CHECK(g.saved("a") == first);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+}
+
+void test_a_failed_reply_leaves_the_session_as_it_was(bool chat_before) {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    if (chat_before) g.chat(0, 500, 300);
+    g.pool.fail_decode = true;
+    g.native(kSecond);
+    g.pool.fail_decode = false;
+    CHECK(g.ids("a") == first);
+    CHECK(g.saved("a") == first);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+}
+
+void test_each_slot_keeps_its_own_session() {
+    Engine g(2);
+    g.native("CREATE a 2048");
+    g.native("CREATE b 2048");
+    g.native(kFirst);
+    g.native("INFER b 8" + Engine::words(700, 150));
+    CHECK(g.rt->native_.holds(0) && g.rt->native_.holds(1));
+    const auto b = g.ids("b");
+    g.chat(1, 500, 300);
+    CHECK(g.rt->native_.holds(0) && !g.rt->native_.holds(1));
+    CHECK(g.saved("b") == b);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+    g.native("INFER b 8 5 6 7");
+    CHECK(g.saved("b") == g.ids("b") && g.ids("b").size() >= b.size() + 10);
+}
+
+void test_a_short_pool_takes_an_idle_session() {
+    Engine g(2, 512);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    g.chat(1, 500, 400);   // does not fit beside the session
+    CHECK(!g.rt->native_.holds(0) && g.cells(0).backed == 0);
+    CHECK(g.saved("a") == first);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+}
+
+}  // namespace
+
+int main() {
+    for (const int slots : {0, 1})
+        for (const int tokens : {30, 300}) test_replies_are_the_same_after_a_chat(slots, tokens);
+    test_a_chat_goes_on_after_a_reply();
+    test_tokens_are_read_again_without_a_copy();
+    test_a_load_ends_the_chat_in_its_slot();
+    test_a_failed_reply_leaves_the_session_as_it_was(false);
+    test_a_failed_reply_leaves_the_session_as_it_was(true);
+    test_each_slot_keeps_its_own_session();
+    test_a_short_pool_takes_an_idle_session();
+    std::printf("native_session_test: %d failure(s)\n", g_fail);
+    return g_fail ? 1 : 0;
+}
