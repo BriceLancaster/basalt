@@ -69,6 +69,20 @@ class EngineError(ValueError):
     request's fault. A ValueError, so every path that ends a request on the engine's ERR line still does."""
 
 
+class NativeRefused(ValueError):
+    """The engine refused a native session command (`NSESSION ERR code=<code> <message>`); `code` names the reason."""
+
+    def __init__(self, message: str, code: str = "engine_error"):
+        super().__init__(message)
+        self.code = code
+
+    @classmethod
+    def from_line(cls, line: str) -> NativeRefused:
+        text = line.split("ERR", 1)[-1].strip()
+        head, _, rest = text.partition(" ")
+        return cls(rest, head[len("code="):]) if head.startswith("code=") else cls(text)
+
+
 class ClientGone(Exception):
     """The client left while its request waited for its turn."""
 

@@ -227,6 +227,14 @@ inline NativeKvImage native_kv_from_saved(const SavedConversation& saved, const 
     return image;
 }
 
+/// The K/V bytes a token takes, from `cells_bytes(n)`, the bytes of n tokens. Measured over many: a few tokens still take
+/// whole pages.
+template <class CellsBytes>
+size_t native_kv_bytes_per_token(CellsBytes cells_bytes, int64_t context) {
+    const int64_t n = std::clamp<int64_t>(context, 1, 4096);
+    return ((size_t) cells_bytes(n) + (size_t) n - 1) / (size_t) n;
+}
+
 /// Training context from the loaded descriptor, else pack GGUF metadata.
 inline int64_t native_training_ctx(int64_t desc_ctx, const Json& meta, const std::string& arch) {
     if (desc_ctx > 0) return desc_ctx;
