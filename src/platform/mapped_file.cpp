@@ -72,6 +72,8 @@ void MappedFile::prefetch(uint64_t, uint64_t) const {}   // no per-range read-ah
 
 uint64_t MappedFile::release(uint64_t, uint64_t) const { return 0; }   // nothing is dropped, so nothing is reported
 
+void MappedFile::advise_random() const {}   // the cache manager has no random-access hint for a view
+
 LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
     // Locked pages count against the process working-set minimum, which lock_resident raises first. A view of a file
     // mapping can still refuse the lock; the caller then touches the pages to get them resident.
@@ -152,6 +154,11 @@ void MappedFile::prefetch(uint64_t off, uint64_t len) const {
 // unmaps them from this process; they stay in the page cache as clean, unmapped pages - the first the kernel takes
 // back under pressure, and a minor fault away when they are needed again. Dropping them from the cache too
 // (POSIX_FADV_DONTNEED) would make every release a re-read from the disk.
+void MappedFile::advise_random() const {
+    if (region_ == nullptr || region_bytes_ == 0) return;
+    (void) madvise(region_, (size_t) region_bytes_, MADV_RANDOM);
+}
+
 uint64_t MappedFile::release(uint64_t off, uint64_t len) const {
     if (data_ == nullptr || region_ == nullptr || len == 0 || off >= size_) return 0;
     const long ps = sysconf(_SC_PAGE_SIZE);
