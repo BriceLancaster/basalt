@@ -127,6 +127,7 @@ Mistral5Model::~Mistral5Model() {
             if (e) cudaEventDestroy(e);
         if (side_[0]) cudaStreamDestroy(side_[0]);
         if (stream_[0]) cudaStreamDestroy(stream_[0]);
+        dump_.close();
         tp_experts_.reset();
         for (basalt::kernels::TpSync* p : {tp_pf_, tp_mtp_, tp_lat_, tp_dec_}) basalt::kernels::tp_sync_free(p);
         if (tp_worker_ && tp_worker_->active()) {
@@ -150,6 +151,7 @@ Mistral5Model::~Mistral5Model() {
         if (e) cudaEventDestroy(e);
     if (side_[0]) cudaStreamDestroy(side_[0]);
     if (stream_[0]) cudaStreamDestroy(stream_[0]);
+    dump_.close();
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
@@ -725,6 +727,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) return {model::Status::Error, "mistral5: the verify head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!dump_routing_file().empty()) {
+        const int rows = std::max(window_rows(), kSoloRows);
+        if (!dump_.open(dump_routing_file(), pack_.geo.n_moe, pack_.geo.n_used, rows, kMaxDrafts, err))
+            return {model::Status::Error, "mistral5: " + err};
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

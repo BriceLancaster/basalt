@@ -156,9 +156,9 @@ temperature.help_in = "top-k"
 dump-residual.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
 dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
 dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
-dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp"], by_hand = true}
+dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp", "mistral5"], by_hand = true}
 dump-routing.help = "write the routed expert ids and weights per layer per position"
-dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position."}
+dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path."}
 no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
@@ -333,9 +333,9 @@ trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `ba
 trace-gap-ms.flag = {value = "MS", eq = true, type = "custom", by_hand = true}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
 trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
-decode-timing.flag = {models = ["qwen4exp"], by_hand = true}
+decode-timing.flag = {models = ["qwen4exp", "mistral5"], by_hand = true}
 decode-timing.help = "decode windows, host phases, adaptive swap bytes and the time to the\nfirst token by phase (serve path)"
-decode-timing.doc = {binary = "serve", text = "Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase."}
+decode-timing.doc = {binary = "serve", text = "Decode windows, host phases, adaptive swap bytes and the time to the first token by phase."}
 draft-log.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "qwen35", "qwen35moe", "hy4flash", "inkling2", "ernie55", "gemma4", "glm5next", "mistral5", "museglimmer"], by_hand = true}
 draft-log.help = "one line per decode window for draft-policy study"
 draft-log.doc = {binary = "serve", text = "One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window)."}
