@@ -46,8 +46,13 @@ check that both pages still render.
 - `/v1/native/sessions` creates an isolated session (`POST` with `model` and `n_ctx`). `POST .../infer` continues
   that session from its own tokens, without the conversation cache. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
-  geometry. A restore rejection is HTTP 409 with `size mismatch`. A context overflow includes `WINDOW_EXCEEDED`.
-  Creating, continuing, exporting and importing a session wait in line with the chats, until the engine runs nothing
+  geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`).
+- `GET /v1/native/sessions` lists the sessions the engine holds, each with its `n_ctx`, its `tokens` and its `owner`:
+  the label its `POST` gave, 1 to 64 letters, digits, `.`, `_`, `:` or `-`, or null.
+- A native error has an `error.code`: `invalid_request` and `window_exceeded` (400, the message includes
+  `WINDOW_EXCEEDED`), `session_not_found` and `model_not_found` (404), `size_mismatch` for a refused import (409),
+  `no_free_slot` (429), `state_not_held` and `engine_error` (500), `engine_unavailable` (503).
+- Creating, continuing, exporting and importing a session wait in line with the chats, until the engine runs nothing
   else; a client that leaves while it waits gives up its place.
   A chat may run in a session's slot in between. The engine then keeps the session's state in RAM and continues or
   exports from there. With RAM short the next `infer` reads the session's tokens again, and an export before it fails.

@@ -5,7 +5,7 @@ import threading
 import time
 from typing import Iterator, Protocol
 
-from serve.engine.errors import KvRoomRefused
+from serve.engine.errors import KvRoomRefused, NativeRefused
 from serve.engine.process_lines import PreemptClock
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import PromptText
@@ -112,27 +112,36 @@ class MockEngine:
                 time.sleep(self.delay)
             yield t
 
+    NATIVE_SLOTS = 2
+
     def native_geometry(self, model=None):
         return {"arch": "mock", "training_ctx": self.max_context, "attention_layers": 1, "gdn_layers": 0,
                 "kv_heads": 1, "head_dim": 8, "kv_format": "int8", "kv_bytes_per_token": 16,
-                "running_bytes": 32, "weights_vram_bytes": 1024, "weights_ram_bytes": 2048}
+                "running_bytes": 32, "weights_vram_bytes": 1024, "weights_ram_bytes": 2048,
+                "slots": self.NATIVE_SLOTS, "window": self.max_context}
 
-    def native_create(self, model, n_ctx):
+    def native_create(self, model, n_ctx, owner=None):
+        if len(self.native_sessions) >= self.NATIVE_SLOTS:
+            raise NativeRefused("no free native slot", "no_free_slot")
         self._native_seq += 1
         sid = f"s{self._native_seq}"
         n_ctx = int(n_ctx or self.max_context)
-        self.native_sessions[sid] = {"n_ctx": n_ctx, "ids": [], "fail": False}
+        self.native_sessions[sid] = {"n_ctx": n_ctx, "ids": [], "owner": owner}
         return {"session_id": sid, "n_ctx": n_ctx, "kv_bytes": 0, "running_bytes": 32}
+
+    def native_list(self) -> list[dict]:
+        return [{"session_id": sid, "n_ctx": s["n_ctx"], "tokens": len(s["ids"]), "owner": s["owner"]}
+                for sid, s in self.native_sessions.items()]
 
     def native_drop(self, sid):
         if sid not in self.native_sessions:
-            raise ValueError("unknown native session")
+            raise NativeRefused("unknown native session", "session_not_found")
         del self.native_sessions[sid]
 
     def native_save(self, sid):
         slot = self.native_sessions.get(sid)
         if slot is None:
-            raise ValueError("unknown native session")
+            raise NativeRefused("unknown native session", "session_not_found")
         import json
         payload = json.dumps({"ids": slot["ids"], "n_ctx": slot["n_ctx"]}).encode()
         return b"BSLTKV01" + payload
@@ -140,28 +149,28 @@ class MockEngine:
     def native_load(self, sid, blob: bytes):
         slot = self.native_sessions.get(sid)
         if slot is None:
-            raise ValueError("unknown native session")
+            raise NativeRefused("unknown native session", "session_not_found")
         if not blob.startswith(b"BSLTKV01") or len(blob) < 9:
-            raise ValueError("size mismatch: truncated")
+            raise NativeRefused("size mismatch: truncated", "size_mismatch")
         import json
         try:
             data = json.loads(blob[8:])
         except ValueError:
-            raise ValueError("size mismatch: truncated") from None
+            raise NativeRefused("size mismatch: truncated", "size_mismatch") from None
         if data.get("n_ctx") != slot["n_ctx"]:
-            raise ValueError("size mismatch: n_ctx")
+            raise NativeRefused("size mismatch: n_ctx", "size_mismatch")
         slot["ids"] = list(data.get("ids") or [])
 
     def native_infer(self, sid, prompt, max_tokens, stop, temperature, tok=None):
         slot = self.native_sessions.get(sid)
         if slot is None:
-            raise ValueError("unknown native session")
+            raise NativeRefused("unknown native session", "session_not_found")
         tok = tok or self.tok
         add = tok.encode(prompt, parse_special=True)
         if not add:
             raise ValueError("prompt tokenized to zero tokens")
         if len(slot["ids"]) + len(add) + int(max_tokens) > slot["n_ctx"]:
-            raise ValueError("WINDOW_EXCEEDED: context overflow")
+            raise NativeRefused("WINDOW_EXCEEDED: context overflow", "window_exceeded")
         before = list(slot["ids"])
         if prompt == "FAIL":
             slot["ids"] = before

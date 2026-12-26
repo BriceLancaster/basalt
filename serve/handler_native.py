@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from urllib.parse import parse_qs, urlsplit
 
-from serve.engine.errors import ClientGone, EngineDied, EngineError
+from serve.engine.errors import ClientGone, EngineDied, EngineError, NativeRefused
 from serve.handler_body import BadBody
 from serve.prompt import ContextOverflow
 
 WINDOW_EXCEEDED = "WINDOW_EXCEEDED"
 SIZE_MISMATCH = "size mismatch"
 NATIVE_STATE_MAX = 2 << 30
+OWNER = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+# The status of each `error.code`. `state_not_held` is no 404 or 503: the session is there, and its next reply brings the
+# state back.
+STATUS = {"invalid_request": 400, "bad_request": 400, "window_exceeded": 400, "model_not_found": 404,
+          "session_not_found": 404, "session_exists": 409, "size_mismatch": 409, "no_free_slot": 429,
+          "state_not_held": 500, "engine_error": 500, "not_supported": 501, "engine_unavailable": 503}
 
 
 class NativeError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, code: str, message: str):
         super().__init__(message)
-        self.status = status
-        self.message = message
+        self.code = code
 
 
 class NativeRoutes:
@@ -75,6 +81,8 @@ class NativeRoutes:
                 q = parse_qs(urlsplit(self.path).query)
                 model = (q.get("model") or [None])[0]
                 return self._json(200, self._native_engine(model).native_geometry(model))
+            if path == "/v1/native/sessions":
+                return self._json(200, {"sessions": self._native_engine().native_list()})
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "state":
                 with self._native_turn() as engine:
@@ -88,12 +96,8 @@ class NativeRoutes:
             self._json(404, {"error": {"message": "not found"}})
         except ClientGone:                               # it left while queued
             pass
-        except NativeError as e:
-            self._native_fail(e)
-        except EngineDied as e:
-            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
         except Exception as e:
-            self._native_engine_error(e)
+            self._native_fail(e)
 
     def _native_post(self, path: str, req: dict):
         try:
@@ -101,9 +105,12 @@ class NativeRoutes:
                 model = req.get("model")
                 n_ctx = req.get("n_ctx", 8192)
                 if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx < 1:
-                    raise NativeError(400, "n_ctx: a positive integer")
+                    raise NativeError("invalid_request", "n_ctx: a positive integer")
+                owner = req.get("owner")
+                if owner is not None and not (isinstance(owner, str) and OWNER.fullmatch(owner)):
+                    raise NativeError("invalid_request", "owner: 1 to 64 letters, digits, '.', '_', ':' or '-'")
                 with self._native_turn(model) as engine:
-                    created = engine.native_create(model, n_ctx)
+                    created = engine.native_create(model, n_ctx, owner)
                 return self._json(200, created)
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "infer":
@@ -111,32 +118,25 @@ class NativeRoutes:
             self._json(404, {"error": {"message": "not found"}})
         except ClientGone:                               # it left while queued
             pass
-        except NativeError as e:
+        except (NativeError, ContextOverflow, ValueError, EngineError, EngineDied) as e:
             self._native_fail(e)
-        except (ContextOverflow, ValueError, EngineError) as e:
-            self._native_engine_error(e)
-        except EngineDied as e:
-            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
     def _native_drop(self, sid: str):
         try:
             self._native_engine().native_drop(sid)
             self.send_response(204)
             self.end_headers()
-        except NativeError as e:
-            self._native_fail(e)
-        except EngineDied as e:
-            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
         except Exception as e:
-            self._native_engine_error(e)
+            self._native_fail(e)
 
     def _native_put_state(self, path: str):
         sid = path.split("/")[4]
         try:
             body = self._native_bytes()
         except BadBody as e:
-            msg = f"{SIZE_MISMATCH}: truncated" if e.status in (400, 413) else str(e)
-            return self._json(409 if SIZE_MISMATCH in msg else e.status, {"error": {"message": msg}})
+            if e.status in (400, 413):
+                return self._native_fail(NativeError("size_mismatch", f"{SIZE_MISMATCH}: truncated"))
+            return self._json(e.status, {"error": {"code": "invalid_request", "message": str(e)}})
         try:
             with self._native_turn() as engine:
                 engine.native_load(sid, body)
@@ -144,20 +144,8 @@ class NativeRoutes:
             self.end_headers()
         except ClientGone:                               # it left while queued
             pass
-        except NativeError as e:
-            self._native_fail(e)
-        except ValueError as e:
-            msg = str(e)
-            if SIZE_MISMATCH not in msg:
-                msg = f"{SIZE_MISMATCH}: {msg}"
-            self._json(409, {"error": {"message": msg}})
-        except EngineDied as e:
-            self._json(503, {"error": {"type": "server_error", "message": str(e)}})
         except Exception as e:
-            msg = str(e)
-            if SIZE_MISMATCH not in msg:
-                msg = f"{SIZE_MISMATCH}: {msg}"
-            self._json(409, {"error": {"message": msg}})
+            self._native_fail(e)
 
     def _native_bytes(self) -> bytes:
         try:
@@ -176,13 +164,13 @@ class NativeRoutes:
     def _native_infer(self, sid: str, req: dict) -> dict:
         prompt = req.get("prompt")
         if not isinstance(prompt, str):
-            raise NativeError(400, "prompt: a string")
+            raise NativeError("invalid_request", "prompt: a string")
         max_tokens = req.get("max_tokens", 128)
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
-            raise NativeError(400, "max_tokens: a positive integer")
+            raise NativeError("invalid_request", "max_tokens: a positive integer")
         stop = req.get("stop")
         if stop is not None and not isinstance(stop, str):
-            raise NativeError(400, "stop: a string, or omitted")
+            raise NativeError("invalid_request", "stop: a string, or omitted")
         temperature = req.get("temperature", 0)
         with self._native_turn() as engine:
             return engine.native_infer(sid, prompt, max_tokens, stop, temperature, tok=self.svc.tok)
@@ -200,32 +188,32 @@ class NativeRoutes:
     def _native_service(self, model=None):
         router = getattr(self.server, "router", None)
         if router is None:
-            raise NativeError(503, "no model is loaded")
+            raise NativeError("engine_unavailable", "no model is loaded")
         svc = router.shown() if not model else (router.service_for(model) or router.shown())
         if svc is None:
-            raise NativeError(404, "model not found")
+            raise NativeError("model_not_found", "model not found")
         self.svc = svc
         return svc
 
     def _native_engine(self, model=None):
         engine = getattr(self._native_service(model), "engine", None)
         if engine is None or not hasattr(engine, "native_create"):
-            raise NativeError(501, "this engine has no native session API")
+            raise NativeError("not_supported", "this engine has no native session API")
         return engine
 
-    def _native_fail(self, e: NativeError):
-        body = {"error": {"message": e.message}}
-        if SIZE_MISMATCH in e.message:
-            return self._json(409, body)
-        if WINDOW_EXCEEDED in e.message:
-            return self._json(400, body)
-        self._json(e.status, body)
-
-    def _native_engine_error(self, e: Exception):
+    def _native_fail(self, e: Exception):
+        """The answer to a failed request: `error.code` names the reason, and STATUS gives its status."""
         msg = str(e)
-        if WINDOW_EXCEEDED in msg or "context_overflow" in msg or "exceed" in msg.lower():
-            return self._json(400, {"error": {"type": "invalid_request_error",
-                                              "message": f"{WINDOW_EXCEEDED}: {msg}"}})
-        if SIZE_MISMATCH in msg:
-            return self._json(409, {"error": {"message": msg}})
-        self._json(500, {"error": {"type": "server_error", "message": msg}})
+        if isinstance(e, (NativeError, NativeRefused)):
+            code = e.code
+        elif isinstance(e, EngineDied):
+            code = "engine_unavailable"
+        else:
+            code = "window_exceeded" if isinstance(e, ContextOverflow) else "engine_error"
+        if code == "engine_error" and (WINDOW_EXCEEDED in msg or "context_overflow" in msg or "exceed" in msg.lower()):
+            code = "window_exceeded"
+        if code == "window_exceeded" and not msg.startswith(f"{WINDOW_EXCEEDED}: "):
+            msg = f"{WINDOW_EXCEEDED}: {msg}"
+        status = STATUS.get(code, 500)
+        self._json(status, {"error": {"type": "server_error" if status >= 500 else "invalid_request_error",
+                                      "code": code, "message": msg}})

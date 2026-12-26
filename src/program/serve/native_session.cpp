@@ -1,4 +1,4 @@
-// src/program/serve/native_session.cpp - named native sessions: create, infer, save, load, drop, and geometry.
+// src/program/serve/native_session.cpp - named native sessions: create, list, infer, save, load, drop, and geometry.
 #include "session_runtime.hpp"
 
 #include "basalt/core/native_kv.hpp"
@@ -39,10 +39,13 @@ bool native_read_file(const std::string& path, std::vector<uint8_t>& bytes, std:
     return true;
 }
 
-void reply_err(const std::string& e) {
-    std::printf("NSESSION ERR %s\n", e.c_str());
+/// The refusal of a command: `code` is for programs, the rest for people.
+void reply_err(const char* code, const std::string& e) {
+    std::printf("NSESSION ERR code=%s %s\n", code, e.c_str());
     std::fflush(stdout);
 }
+
+constexpr const char* kCommands = "expected NSESSION CREATE/LIST/DROP/INFER/SAVE/LOAD";
 
 std::string native_kv_format(const basalt::program::CommonOptions& o) {
     return o.kv.empty() ? std::string("default") : o.kv;
@@ -200,7 +203,7 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
             else add.push_back((int32_t) std::strtol(tok.c_str(), nullptr, 10));
         }
     }
-    if (add.empty()) { reply_err("empty prompt"); return; }
+    if (add.empty()) { reply_err("bad_request", "empty prompt"); return; }
     const size_t prompt = s.ids.size() + add.size();
     if ((int64_t) prompt + max_new > std::min<int64_t>(s.n_ctx, o.max_context)) {
         std::printf("ERR WINDOW_EXCEEDED context_overflow prompt=%zu max_new=%lld context=%lld: WINDOW_EXCEEDED\n",
@@ -213,7 +216,7 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
     std::optional<basalt::core::SavedConversation> before;   // the state a failed reply goes back to
     if (s.in_cells) {
         before.emplace();
-        if (!native_capture(s, *before, e)) { reply_err(e); return; }
+        if (!native_capture(s, *before, e)) { reply_err("engine_error", e); return; }
     } else if (s.image) {
         before = std::move(s.image);
         s.image.reset();
@@ -239,8 +242,8 @@ void SessionRuntime::native_command(const std::string& cmd) {
         const auto geom = session().native_geom();
         const int64_t attn = geom.attention_layers > 0 ? geom.attention_layers : model_.desc().n_layers;
         const int64_t gdn = geom.gdn_layers;
-        size_t kv_one = session().cells_bytes(1);
-        if (kv_one == 0) kv_one = session().cells_bytes(16) / 16;
+        const size_t kv_one = basalt::core::native_kv_bytes_per_token(
+            [this](int64_t n) { return session().cells_bytes(n); }, o.max_context);
         uint64_t pack = model_file.pack_bytes();
         if (pack == 0) basalt::platform::file_size(o.model, pack);
         uint64_t vram = 0;
@@ -250,34 +253,44 @@ void SessionRuntime::native_command(const std::string& cmd) {
                                                                   model_.desc().arch);
         std::printf("GEOMETRY arch=%s training_ctx=%lld attention_layers=%lld gdn_layers=%lld kv_heads=%lld "
                     "head_dim=%lld kv_format=%s kv_bytes_per_token=%zu running_bytes=%zu weights_vram_bytes=%llu "
-                    "weights_ram_bytes=%llu\n",
+                    "weights_ram_bytes=%llu slots=%zu window=%lld\n",
                     model_.desc().arch.c_str(), (long long) training, (long long) attn,
                     (long long) gdn, (long long) geom.kv_heads, (long long) geom.head_dim, native_kv_format(o).c_str(),
-                    kv_one, session().running_bytes(), (unsigned long long) vram, (unsigned long long) pack);
+                    kv_one, session().running_bytes(), (unsigned long long) vram, (unsigned long long) pack,
+                    sessions_.size(), (long long) o.max_context);
         std::fflush(stdout);
         return;
     }
     std::istringstream in(cmd);
     std::string tag, op, id;
     in >> tag >> op >> id;
-    if (tag != "NSESSION" || op.empty()) { reply_err("expected NSESSION CREATE/DROP/INFER/SAVE/LOAD"); return; }
+    if (tag != "NSESSION" || op.empty()) { reply_err("bad_request", kCommands); return; }
     std::string e;
+    if (op == "LIST") {
+        std::string all;
+        for (const auto& [name, s] : native_.all())
+            all += " id=" + name + ",n_ctx=" + std::to_string(s.n_ctx) + ",tokens=" + std::to_string(s.ids.size()) + ",owner=" + s.owner;
+        std::printf("NSESSION OK LIST%s\n", all.c_str());
+        std::fflush(stdout);
+        return;
+    }
     if (op == "CREATE") {
         int64_t n_ctx = 0;
-        in >> n_ctx;
-        if (id.empty() || n_ctx < 1) { reply_err("NSESSION CREATE <id> <n_ctx>"); return; }
-        if (n_ctx > o.max_context) { reply_err("WINDOW_EXCEEDED: n_ctx exceeds the engine context"); return; }
-        if (native_.find(id) != nullptr) { reply_err("native session already exists"); return; }
+        std::string owner;
+        in >> n_ctx >> owner;
+        if (id.empty() || n_ctx < 1) { reply_err("bad_request", "NSESSION CREATE <id> <n_ctx> [owner]"); return; }
+        if (n_ctx > o.max_context) { reply_err("window_exceeded", "WINDOW_EXCEEDED: n_ctx exceeds the engine context"); return; }
+        if (native_.find(id) != nullptr) { reply_err("session_exists", "native session already exists"); return; }
         const int slot = native_.free_slot(sessions_.size());
-        if (slot < 0) { reply_err("no free native slot"); return; }
-        native_.add(id, slot, n_ctx);
+        if (slot < 0) { reply_err("no_free_slot", "no free native slot"); return; }
+        native_.add(id, slot, n_ctx, owner);
         std::printf("NSESSION OK CREATE %s n_ctx=%lld kv_bytes=0 running_bytes=%zu\n", id.c_str(), (long long) n_ctx,
                     sessions_[(size_t) slot]->running_bytes());
         std::fflush(stdout);
         return;
     }
     NativeSession* const found = native_.find(id);
-    if (found == nullptr) { reply_err("unknown native session"); return; }
+    if (found == nullptr) { reply_err("session_not_found", "unknown native session"); return; }
     NativeSession& s = *found;
     if (op == "DROP") {
         native_.drop(id);
@@ -288,16 +301,16 @@ void SessionRuntime::native_command(const std::string& cmd) {
     if (op == "SAVE") {
         std::string path;
         in >> path;
-        if (path.empty()) { reply_err("NSESSION SAVE <id> <path>"); return; }
+        if (path.empty()) { reply_err("bad_request", "NSESSION SAVE <id> <path>"); return; }
         if (!s.has_state()) {
-            reply_err("a chat took the session's cells and RAM kept no copy; its next reply reads its tokens again");
+            reply_err("state_not_held", "a chat took the session's cells and RAM kept no copy; its next reply reads its tokens again");
             return;
         }
         basalt::core::SavedConversation image;
-        if (!s.image && !native_capture(s, image, e)) { reply_err(e); return; }
+        if (!s.image && !native_capture(s, image, e)) { reply_err("engine_error", e); return; }
         const auto packed = basalt::core::native_kv_pack(
             basalt::core::native_kv_from_saved(s.image ? *s.image : image, native_identity(s.n_ctx)));
-        if (!native_write_file(path, packed, e)) { reply_err(e); return; }
+        if (!native_write_file(path, packed, e)) { reply_err("engine_error", e); return; }
         std::printf("NSESSION OK SAVE %s bytes=%zu\n", id.c_str(), packed.size());
         std::fflush(stdout);
         return;
@@ -305,14 +318,14 @@ void SessionRuntime::native_command(const std::string& cmd) {
     if (op == "LOAD") {
         std::string path;
         in >> path;
-        if (path.empty()) { reply_err("NSESSION LOAD <id> <path>"); return; }
+        if (path.empty()) { reply_err("bad_request", "NSESSION LOAD <id> <path>"); return; }
         std::vector<uint8_t> bytes;
-        if (!native_read_file(path, bytes, e)) { reply_err(e); return; }
+        if (!native_read_file(path, bytes, e)) { reply_err("size_mismatch", e); return; }
         basalt::core::NativeKvImage peek;
         std::string ignore;
         const auto ident = native_identity(s.n_ctx);
         if (!basalt::core::native_kv_unpack(bytes.data(), bytes.size(), ident, 0, peek, ignore)) {
-            reply_err(ignore.empty() ? std::string(basalt::core::kNativeKvSizeMismatch) : ignore);
+            reply_err("size_mismatch", ignore.empty() ? std::string(basalt::core::kNativeKvSizeMismatch) : ignore);
             return;
         }
         if (!peek.ids.empty()) {
@@ -321,7 +334,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
             basalt::core::RunningState rs;
             if (cells.running_state((int64_t) peek.ids.size(), false, rs).ok()) running_want = rs.bytes();
             if (peek.running.size() != running_want) {
-                reply_err(std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length");
+                reply_err("size_mismatch", std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length");
                 return;
             }
         }
@@ -331,7 +344,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
         if (!native_restore(s, saved, e)) {
             if (e.find(basalt::core::kNativeKvSizeMismatch) == std::string::npos)
                 e = std::string(basalt::core::kNativeKvSizeMismatch) + ": " + e;
-            reply_err(e);
+            reply_err("size_mismatch", e);
             return;
         }
         std::printf("NSESSION OK LOAD %s\n", id.c_str());
@@ -343,11 +356,11 @@ void SessionRuntime::native_command(const std::string& cmd) {
         in >> max_new;
         std::string rest;
         std::getline(in, rest);
-        if (max_new < 1) { reply_err("NSESSION INFER <id> <max_new> [k=v ...] <ids>"); return; }
+        if (max_new < 1) { reply_err("bad_request", "NSESSION INFER <id> <max_new> [k=v ...] <ids>"); return; }
         native_infer(s, max_new, rest);
         return;
     }
-    reply_err("expected NSESSION CREATE/DROP/INFER/SAVE/LOAD");
+    reply_err("bad_request", kCommands);
 }
 
 }  // namespace basalt::program::serve
