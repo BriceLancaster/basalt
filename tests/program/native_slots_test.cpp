@@ -20,7 +20,7 @@ int run_native_slots_test() {
     slots.add("a", 0, 64);
     check(slots.free_slot(1) == -1, "a one-slot engine has no second session");
     check(slots.free_slot(2) == 1, "the next session takes the next slot");
-    slots.add("b", 1, 64);
+    slots.add("b", 1, 64, "client:7");
     check(slots.find("a") != nullptr && slots.find("c") == nullptr, "a session is found by its id");
 
     auto& a = *slots.find("a");
@@ -41,6 +41,8 @@ int run_native_slots_test() {
     check(slots.holds(0) && !a.image, "the next reply replaces the copy");
     a.leave(std::nullopt);
     check(a.ids.size() == 4 && !a.has_state(), "without a copy only the tokens stay, to be read again");
+
+    check(a.owner.empty() && b.owner == "client:7" && slots.all().size() == 2, "each session names its owner");
 
     b.enter({9});
     slots.drop("a");

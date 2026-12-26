@@ -20,6 +20,7 @@ namespace basalt::program::serve {
 struct NativeSession {
     int slot = 0;
     int64_t n_ctx = 0;
+    std::string owner;                                    ///< who made it, as the client named itself; may be empty
     std::vector<int32_t> ids;
     bool in_cells = false;                                ///< the slot's cells and running state hold `ids`
     std::optional<basalt::core::SavedConversation> image; ///< the state of `ids`, kept while they are not in the cells
@@ -45,13 +46,15 @@ public:
         const auto it = by_id_.find(id);
         return it == by_id_.end() ? nullptr : &it->second;
     }
-    void add(const std::string& id, int slot, int64_t n_ctx) {
+    void add(const std::string& id, int slot, int64_t n_ctx, std::string owner = {}) {
         NativeSession s;
         s.slot = slot;
         s.n_ctx = n_ctx;
+        s.owner = std::move(owner);
         by_id_.insert_or_assign(id, std::move(s));
     }
     void drop(const std::string& id) { by_id_.erase(id); }
+    const std::map<std::string, NativeSession>& all() const { return by_id_; }
 
     /// The first of `slots` slots that no session keeps, -1 when all are kept.
     int free_slot(size_t slots) const {

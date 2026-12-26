@@ -9,7 +9,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import EngineDied, EngineSilent, NativeRefused, WakeBlocked
 from serve.util import vram
 from serve.engine.process_lines import request_err
 from serve.util.text import Detokenizer, StopMatcher
@@ -444,23 +444,25 @@ class EngineControl:
                 raise EngineDied("the engine ended")
             return line.strip()
 
-    def native_geometry(self, model=None):
+    def _native_command(self, command: str) -> str:
+        """The engine's answer to `command`; NativeRefused when it refused it."""
         with self.native_lock:
-            line = self._native_reply("GEOMETRY")
-        if line.startswith("NSESSION ERR") or line.startswith("ERR"):
-            raise ValueError(line.split(" ", 2)[-1])
+            line = self._native_reply(command)
+        if line.startswith(("NSESSION ERR", "ERR")):
+            raise NativeRefused.from_line(line)
+        return line
+
+    def native_geometry(self, model=None):
+        line = self._native_command("GEOMETRY")
         out = {}
         for word in line.split()[1:]:
             k, _, v = word.partition("=")
             out[k] = int(v) if v.isdigit() else v
         return out
 
-    def native_create(self, model, n_ctx):
+    def native_create(self, model, n_ctx, owner=None):
         sid = f"s{int(time.time() * 1000) % 100000000}{os.getpid() % 1000}"
-        with self.native_lock:
-            line = self._native_reply(f"NSESSION CREATE {sid} {int(n_ctx)}")
-        if "ERR" in line.split()[1:2] or line.startswith("NSESSION ERR") or line.startswith("ERR"):
-            raise ValueError(line.split("ERR", 1)[-1].strip())
+        line = self._native_command(f"NSESSION CREATE {sid} {int(n_ctx)} {owner or ''}".rstrip())
         facts = {}
         for word in line.split()[3:]:
             k, _, v = word.partition("=")
@@ -469,21 +471,23 @@ class EngineControl:
                 "kv_bytes": int(facts.get("kv_bytes") or 0),
                 "running_bytes": int(facts.get("running_bytes") or 0)}
 
+    def native_list(self) -> list[dict]:
+        out = []
+        for word in self._native_command("NSESSION LIST").split()[3:]:
+            f = dict(kv.partition("=")[::2] for kv in word.split(","))
+            out.append({"session_id": f["id"], "n_ctx": int(f["n_ctx"]), "tokens": int(f["tokens"]),
+                        "owner": f["owner"] or None})
+        return out
+
     def native_drop(self, sid):
-        with self.native_lock:
-            line = self._native_reply(f"NSESSION DROP {sid}")
-        if "ERR" in line:
-            raise ValueError(line.split("ERR", 1)[-1].strip())
+        self._native_command(f"NSESSION DROP {sid}")
 
     def native_save(self, sid) -> bytes:
         import tempfile
         fd, path = tempfile.mkstemp(prefix="basalt-ns-")
         os.close(fd)
         try:
-            with self.native_lock:
-                line = self._native_reply(f"NSESSION SAVE {sid} {path}")
-            if "ERR" in line:
-                raise ValueError(line.split("ERR", 1)[-1].strip())
+            self._native_command(f"NSESSION SAVE {sid} {path}")
             with open(path, "rb") as f:
                 return f.read()
         finally:
@@ -500,10 +504,7 @@ class EngineControl:
         finally:
             os.close(fd)
         try:
-            with self.native_lock:
-                line = self._native_reply(f"NSESSION LOAD {sid} {path}")
-            if "ERR" in line or "size mismatch" in line:
-                raise ValueError(line.split("ERR", 1)[-1].strip() if "ERR" in line else line)
+            self._native_command(f"NSESSION LOAD {sid} {path}")
         finally:
             try:
                 os.remove(path)
@@ -573,7 +574,7 @@ class EngineControl:
                     return {"text": text, "prompt_tokens": len(prompt_ids), "completion_tokens": n}
                 if line.startswith(("ERR", "NSESSION ERR")):
                     done = True
-                    raise ValueError(line.split("ERR", 1)[-1].strip())
+                    raise NativeRefused.from_line(line)
         finally:
             if not done:                                # STOP and drain to its DONE: the next request reads these lines
                 try:

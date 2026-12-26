@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
+from serve.engine.errors import NativeRefused
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
@@ -47,6 +48,8 @@ class NativeApi(unittest.TestCase):
         self.assertEqual(geo["kv_bytes_per_token"], 16)
         self.assertGreater(geo["running_bytes"], 0)
         self.assertGreater(geo["training_ctx"], 0)
+        self.assertGreater(geo["slots"], 0)
+        self.assertGreater(geo["window"], 0)
 
         status, _, raw = self.call("POST", "/v1/native/sessions", {"model": "mock", "n_ctx": 256})
         self.assertEqual(status, 200)
@@ -100,6 +103,70 @@ class NativeApi(unittest.TestCase):
                                    {"prompt": "ask", "max_tokens": 4})
         self.assertEqual(status, 200)
         self.assertIn("text", json.loads(raw))
+
+
+    def test_sessions_are_listed_with_their_owner(self):
+        self.assertEqual(self.call("GET", "/v1/native/sessions")[2], b'{"sessions": []}')
+        ids = [json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256, **who})[2])["session_id"]
+               for who in ({"owner": "pager:41-9"}, {})]
+        self.call("POST", f"/v1/native/sessions/{ids[0]}/infer", {"prompt": "ask", "max_tokens": 4})
+        first, second = json.loads(self.call("GET", "/v1/native/sessions")[2])["sessions"]
+        self.assertEqual((first["session_id"], first["owner"], first["n_ctx"]), (ids[0], "pager:41-9", 256))
+        self.assertGreater(first["tokens"], 0)
+        self.assertEqual((second["session_id"], second["owner"], second["tokens"]), (ids[1], None, 0))
+        for owner in ("", "two words", "a,b", "a=b", "line\n", "x" * 65, 7):
+            status, _, raw = self.call("POST", "/v1/native/sessions", {"owner": owner})
+            self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "invalid_request"), owner)
+
+    def test_each_refusal_has_a_code(self):
+        def refused(*call, **kw):
+            status, _, raw = self.call(*call, **kw)
+            return status, json.loads(raw)["error"]["code"]
+
+        gone = "/v1/native/sessions/gone"
+        for call in (("GET", f"{gone}/state"), ("PUT", f"{gone}/state", b"BSLTKV01{}"), ("DELETE", gone),
+                     ("POST", f"{gone}/infer", {"prompt": "ask"})):
+            self.assertEqual(refused(*call), (404, "session_not_found"), call)
+        sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 8})[2])["session_id"]
+        path = f"/v1/native/sessions/{sid}"
+        self.assertEqual(refused("POST", f"{path}/infer", {"prompt": "too long"}), (400, "window_exceeded"))
+        self.assertEqual(refused("POST", f"{path}/infer", {"prompt": 1}), (400, "invalid_request"))
+        self.assertEqual(refused("PUT", f"{path}/state", b"XXXX"), (409, "size_mismatch"))
+        self.call("POST", "/v1/native/sessions", {})
+        self.assertEqual(refused("POST", "/v1/native/sessions", {}), (429, "no_free_slot"))
+
+
+class NativeLines(unittest.TestCase):
+    """ProcessEngine reads the engine's answers to the session commands."""
+
+    def engine(self, answer):
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        engine.sent = []
+        engine._native_reply = lambda command: engine.sent.append(command) or answer
+        return engine
+
+    def test_list(self):
+        engine = self.engine("NSESSION OK LIST id=s1,n_ctx=4096,tokens=207,owner=pager:41-9 id=s2,n_ctx=8,tokens=0,owner=")
+        self.assertEqual(engine.native_list(), [
+            {"session_id": "s1", "n_ctx": 4096, "tokens": 207, "owner": "pager:41-9"},
+            {"session_id": "s2", "n_ctx": 8, "tokens": 0, "owner": None}])
+        self.assertEqual(self.engine("NSESSION OK LIST").native_list(), [])
+
+    def test_create_names_its_owner(self):
+        engine = self.engine("NSESSION OK CREATE s1 n_ctx=64 kv_bytes=0 running_bytes=8")
+        engine.native_create(None, 64, "pager:41-9")
+        engine.native_create(None, 64)
+        self.assertTrue(engine.sent[0].endswith(" 64 pager:41-9"), engine.sent)
+        self.assertTrue(engine.sent[1].endswith(" 64"), engine.sent)
+
+    def test_a_refusal_keeps_its_code(self):
+        for line, code, message in (
+                ("NSESSION ERR code=session_not_found unknown native session", "session_not_found",
+                 "unknown native session"),
+                ("NSESSION ERR unknown native session", "engine_error", "unknown native session")):
+            with self.assertRaises(NativeRefused) as e:
+                self.engine(line).native_drop("s1")
+            self.assertEqual((e.exception.code, str(e.exception)), (code, message))
 
 
 class NativeInferStop(unittest.TestCase):

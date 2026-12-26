@@ -93,6 +93,9 @@ int main() {
     ctx.u = 1048576;
     kvs.members["qwen4exp.context_length"] = ctx;
     meta.members["gguf_kv"] = kvs;
+    const auto paged = [](int64_t n) { return (size_t) (n + 3) / 4 * 4 * 100; };   // whole pages of 4 tokens
+    check(basalt::core::native_kv_bytes_per_token(paged, 65536) == 100, "a token is charged its own bytes, not a page's");
+    check(basalt::core::native_kv_bytes_per_token(paged, 6) == 134, "a short context is charged the pages it takes");
     check(basalt::core::native_training_ctx(0, meta, "qwen4exp") == 1048576,
           "training_ctx reads qwen4exp.context_length from pack metadata");
     check(basalt::core::native_training_ctx(8192, meta, "qwen4exp") == 8192,
