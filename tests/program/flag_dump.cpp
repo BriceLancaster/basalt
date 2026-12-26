@@ -14,6 +14,9 @@
 #if BASALT_MODEL_INKLING2
 #include "models/inkling2/dflash2.hpp"
 #endif
+#if BASALT_MODEL_MISTRAL5
+#include "models/mistral5/routing_dump.hpp"
+#endif
 
 #include <cinttypes>
 #include <cstdio>
@@ -135,6 +138,9 @@ void dump_globals() {
     put("diag.exp", d.exp); put("diag.exp_case", d.exp_case);
 #if BASALT_MODEL_INKLING2
     put("inkling2.draft_vocab", basalt::models::inkling2::dflash2_vocab_file());
+#endif
+#if BASALT_MODEL_MISTRAL5
+    put("mistral5.dump_routing", basalt::models::mistral5::dump_routing_file());
 #endif
 }
 

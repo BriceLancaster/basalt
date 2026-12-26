@@ -124,6 +124,17 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                                       cudaMemcpyDeviceToHost) != cudaSuccess)
                     return {model::Status::Error, "mistral5: copying the logits failed"};
             }
+            if (m_.routing_dump().on()) {
+                bool ok0 = false, ok1 = false;
+                m_.tp_worker().run_pair([&] { ok0 = core::window_sync::host_sync(stream_) == cudaSuccess; },
+                                        [&] { ok1 = core::window_sync::host_sync(r1_.stream) == cudaSuccess; });
+                if (!ok0 || !ok1 || m_.tp_timed_out_any()) {
+                    m_.tp_recover_or_exit(2000);
+                    return {model::Status::Error, "mistral5: the tensor pair's window failed"};
+                }
+                std::string dump_err;
+                if (!m_.routing_dump().flush(n, dump_err)) return {model::Status::Error, "mistral5: " + dump_err};
+            }
             continue;
         }
         // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
@@ -152,6 +163,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             core::device_copy(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                               cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "mistral5: copying the logits failed"};
+        if (m_.routing_dump().on()) {
+            if (core::window_sync::host_sync(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the window failed"};
+            std::string dump_err;
+            if (!m_.routing_dump().flush(n, dump_err)) return {model::Status::Error, "mistral5: " + dump_err};
+        }
     }
     if (m_.tp2()) {
         if (!tp2_synced) {

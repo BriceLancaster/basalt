@@ -200,6 +200,12 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
     if (ok && m_.experts()->failed(err)) ok = false;
     if (ok)
         for (const Seg& sg : segs_) sg.s->stale_ = false;
+    if (ok && m_.routing_dump().on()) {
+        int rows = 0;
+        for (const Seg& sg : segs_) rows += sg.rows;
+        std::string dump_err;
+        if (!m_.routing_dump().flush(rows, dump_err)) ok = false;
+    }
     segs_.clear();
     any_head_ = false;
     return ok;

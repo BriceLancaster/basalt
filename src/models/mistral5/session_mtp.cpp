@@ -50,7 +50,9 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
     bk::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.f;
+    dump_draft_step_ = 0;
     for (int j = 0; j < n; ++j) {
+        dump_draft_step_ = j;
         const int32_t* pos = b.dr.io + (size_t) j * S;
         const int32_t* tok = b.dr.io + (size_t) (kMaxDrafts + j) * S;
         int32_t* pick = b.dr.io + (size_t) (kMaxDrafts + 1 + j) * S;
@@ -73,6 +75,7 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         bk::sample_tokens(b.logits, rows, (int) head.rows, nullptr, 0, greedy, pick, stream_);
         bk::row_logprobs(b.logits, rows, (int) head.rows, pick, 0, lp, b.dr.lp_scr, stream_);
     }
+    dump_draft_step_ = -1;
 }
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
@@ -153,7 +156,9 @@ void Session::draft_chain(int n, int64_t keys) {
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
+    dump_draft_step_ = 0;
     for (int j = 0; j < n; ++j) {
+        dump_draft_step_ = j;
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
@@ -184,6 +189,7 @@ void Session::draft_chain(int n, int64_t keys) {
         bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
                            m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
     }
+    dump_draft_step_ = -1;
 }
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
@@ -247,6 +253,8 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (m_.routing_dump().on() && !m_.routing_dump().flush_drafts(ds_.pending, err))
+        return {model::Status::Error, "mistral5: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
