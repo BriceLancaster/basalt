@@ -70,7 +70,7 @@ class EngineError(ValueError):
 
 
 class ClientGone(Exception):
-    """The client left while its request waited for its model's turn."""
+    """The client left while its request waited for its turn."""
 
 
 class EngineStuck(RuntimeError):

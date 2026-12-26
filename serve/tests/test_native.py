@@ -114,7 +114,8 @@ class NativeInferStop(unittest.TestCase):
         engine._died = lambda: RuntimeError("dead")
         lines = queue.Queue()
         stdin = SimpleNamespace(write=written.append, flush=lambda: None)
-        engine._run = SimpleNamespace(proc=SimpleNamespace(stdin=stdin), wlock=threading.Lock(), lines=lines)
+        engine._run = SimpleNamespace(proc=SimpleNamespace(stdin=stdin), wlock=threading.Lock(), lines=lines,
+                                      native_q=queue.Queue())
         for piece in ("hello", "\nUser:", "tail"):
             for t in tok.encode(piece):
                 lines.put(f"T {t}")

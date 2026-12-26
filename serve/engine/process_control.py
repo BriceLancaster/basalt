@@ -522,10 +522,12 @@ class EngineControl:
             return self._native_infer_run(cmd, ids, int(max_tokens), stop, tok)
 
     def _native_infer_run(self, cmd, prompt_ids, max_tokens, stop, tok):
-        run = self._run
+        run, born = self._run, self.gen
         if not self.alive():
             raise EngineDied("the engine is not running")
-        proc, wlock, lines = run.proc, run.wlock, run.lines
+        proc, wlock, lines, refusals = run.proc, run.wlock, run.lines, run.native_q
+        while not refusals.empty():                     # the late answer to a command that timed out
+            refusals.get_nowait()
         try:
             with wlock:
                 proc.stdin.write(cmd + "\n")
@@ -534,10 +536,23 @@ class EngineControl:
             raise self._died() from None
         detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
         text, n, done, stop_sent = "", 0, False, False
+        heard = time.monotonic()
         try:
             while True:
-                line = lines.get(timeout=300)
+                try:
+                    line = lines.get(timeout=0.2)
+                except queue.Empty:
+                    if not refusals.empty():            # refused before it ran: NSESSION ERR, and no DONE follows
+                        line = refusals.get_nowait()
+                    elif time.monotonic() - heard >= self.NATIVE_SILENCE_S:
+                        raise TimeoutError("the engine did not answer the native session command") from None
+                    else:
+                        continue
+                if line is _WAKE:
+                    continue
+                heard = time.monotonic()
                 if line is None:
+                    done = True
                     raise EngineDied("the engine ended")
                 if line.startswith("T "):
                     n += 1
@@ -556,18 +571,20 @@ class EngineControl:
                 if line.startswith("DONE"):
                     done = True
                     return {"text": text, "prompt_tokens": len(prompt_ids), "completion_tokens": n}
-                if line.startswith("ERR") or line.startswith("NSESSION ERR"):
+                if line.startswith(("ERR", "NSESSION ERR")):
                     done = True
-                    raise ValueError(line.split(" ", 1)[-1])
+                    raise ValueError(line.split("ERR", 1)[-1].strip())
         finally:
-            if not done:
+            if not done:                                # STOP and drain to its DONE: the next request reads these lines
                 try:
                     with wlock:
                         proc.stdin.write("STOP\n")
                         proc.stdin.flush()
                 except (OSError, ValueError, AttributeError):
                     pass
+                self._drain_control("DONE", born=born)
 
+    NATIVE_SILENCE_S = 300.0   # a native reply may go this long without a line
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
@@ -602,12 +619,7 @@ class EngineControl:
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
         have_ctl = False
         if self.batch:
-            turn = self._take_control(threading.Event(), 1)
-            try:
-                while True:
-                    next(turn)
-            except StopIteration:
-                have_ctl = True
+            have_ctl = self._hold_control(threading.Event(), 1)
         try:
             self._send(command)
             deadline = time.monotonic() + timeout
