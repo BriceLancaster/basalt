@@ -404,6 +404,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.paths = o.native_shards;
     lreq.diag_dump = o.diag_dump;
     lreq.diag_tier_ram = o.diag_tier_ram;
+    lreq.ram_lowbit = o.ram_lowbit == "q2_0";
     lreq.diag_tier_vram = o.diag_tier_vram;
     lreq.gpus = o.gpus;
     lreq.max_context = o.max_context;

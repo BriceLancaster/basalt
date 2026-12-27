@@ -20,6 +20,8 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
+`--ram-lowbit q2_0` is opt-in and off by default. RAM-tier experts are then requantized from the pack MXFP4 to Q2_0 (a second rounding). VRAM experts stay the pack MXFP4. CPU experts in RAM run the Q2_0 kernels. A promotion or a prompt copy reads the pack MXFP4, so the card still computes those experts at pack precision. The default path is unchanged. Quality of the Q2_0 RAM path is not scored on this page yet: run the quality suite on a GPU box with the flag on and pin the expert tiers.
+
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
   With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel

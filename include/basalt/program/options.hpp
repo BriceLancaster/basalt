@@ -152,6 +152,7 @@ struct CommonOptions {
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     /// --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     int diag_tier_ram = model::flag_default::diag_tier_ram, diag_tier_vram = model::flag_default::diag_tier_vram;
+    std::string ram_lowbit = "off";   ///< --ram-lowbit: off or q2_0 (Mistral 5 RAM-tier experts)
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)
