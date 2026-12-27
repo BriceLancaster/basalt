@@ -32,6 +32,12 @@ inline bool q2_window_prefill_stays_on_cpu(bool ram_lowbit, int prompt_tokens, i
     return ram_lowbit && prompt_tokens > 0 && prompt_tokens <= chunk_from;
 }
 
+/// During that window prefill, do not refill SSD experts into RAM. Each refill reads the MXFP4 blob
+/// and converts it to Q2 on the host, which stalls the gap between windows.
+inline bool q2_window_prefill_skips_refill(bool ram_lowbit, bool defer_gpu_copies) {
+    return ram_lowbit && defer_gpu_copies;
+}
+
 /// Dequantize each MXFP4 row and quantize it as asymmetric 2-bit. `src` is a gateless MXFP4 blob, `dst` a
 /// RAM blob of `q2_0_gateless_bytes`. False with a reason when the geometry or the buffers do not match.
 bool mxfp4_to_q2_0_gateless(const uint8_t* src, uint8_t* dst, int64_t n_embd, int64_t n_ff, std::string& err);

@@ -244,6 +244,21 @@ int main() {
     // A 203-token prompt stays on decode windows when experts are off the card (chunk_from 320).
     // RAM Q2 window prefill computes those experts from the RAM copy, not by re-reading the pack.
     check(kernels::cpu::q2_window_prefill_stays_on_cpu(true, 203, 320), "203-token RAM Q2 prefill stays on CPU windows");
+    check(kernels::cpu::q2_window_prefill_skips_refill(true, true), "prompt windows do not refill and convert SSD experts");
+    check(!kernels::cpu::q2_window_prefill_skips_refill(true, false), "decode still refills SSD experts into RAM");
+    // The gap between 16-row windows of a 203-token prompt: 28 layers, and the SSD misses a refill would convert.
+    {
+        const int windows = (203 + 15) / 16, layers = 28, misses = 34;
+        const uint64_t blob = kernels::cpu::mxfp4_gateless_bytes(768, 4096);
+        uint64_t refill_bytes = 0;
+        for (int w = 0; w < windows; ++w)
+            for (int l = 0; l < layers; ++l)
+                if (!kernels::cpu::q2_window_prefill_skips_refill(true, true)) refill_bytes += (uint64_t) misses * blob;
+        check(refill_bytes == 0, "a 203-token RAM Q2 window prefill reads no MXFP4 refill between windows");
+        uint64_t decode_bytes = 0;
+        if (!kernels::cpu::q2_window_prefill_skips_refill(true, false)) decode_bytes = (uint64_t) misses * blob;
+        check(decode_bytes == (uint64_t) misses * blob, "decode still reads an SSD miss for the RAM refill");
+    }
     check(!kernels::cpu::q2_window_prefill_stays_on_cpu(true, 512, 320), "a long prompt still stages pack MXFP4");
     check(!kernels::cpu::q2_window_prefill_stays_on_cpu(false, 203, 320), "the default path is unchanged");
     check(kernels::cpu::q2_cpu_ram_home(true, true), "window prefill reads the RAM Q2 copy");

@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/mxfp4_q2.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -155,7 +156,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
-    if (reads_.is_open() && !direct_vram_ssd_ && !read_misses(layer, ids, k, lk.reading, err)) return false;
+    if (reads_.is_open() && !direct_vram_ssd_ && !kernels::cpu::q2_window_prefill_skips_refill(s_.ram_lowbit, defer_gpu_copies_) && !read_misses(layer, ids, k, lk.reading, err)) return false;
     if (direct_vram_ssd_) std::fill(lk.reading, lk.reading + k, false);
     int n_main_hits = 0, n_peer_hits = 0;
     for (int i = 0; i < k; ++i) {
