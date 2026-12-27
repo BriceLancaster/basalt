@@ -61,7 +61,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
-| `--decode-timing` | serve | Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
+| `--decode-timing` | serve | Decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy, and the batch rounds where the model measures them (DeepSeek V4.1, Mistral 5). For benchmarks; against `--diag-tier-frozen`: [placement](placement.md). Config: `"reproducible": true` under `engine`. |
 
@@ -74,7 +74,7 @@ Repeating a prompt later in a session can give a different result because earlie
 experts. To exclude adaptive swaps from an identity check, set `--adapt-swaps 0` and, for a peer tier,
 `--peer-adapt-swaps 0`.
 
-On the Qwen4 request decode loop, `--decode-timing` prints `basalt decode timing` and `basalt decode host`.
+On the request decode loop, `--decode-timing` prints `basalt decode timing` and `basalt decode host`.
 The first summarizes verify, commit/emit and drafting; the second breaks out host phases at the loop's timing
 marks. The `profile read` and `draft prof read` marks do little without `--profile`. Adaptive copy-worker
 time overlaps the loop. Swap MiB count submitted expert copies into devices that run layers (including
@@ -104,7 +104,7 @@ line gives actual reuse, which can still include a shorter shared prefix. The ch
 | Flag | Binary | What it does |
 |---|---|---|
 | `--dump-residual`, `--dump-mixed`, `--dump-final-r` | CLI | Write residual or head inputs as f32, for bisecting. |
-| `--dump-routing` | CLI | Routed expert ids and weights per layer and position. |
+| `--dump-routing` | CLI | Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path, including one MTP record per draft step. Draft CUDA graphs replay the device copies; the host arms the dump after each draft launch. |
 | `--spec-oracle FILE` | CLI | With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test. |
 | `--prefill-until P` | CLI | Batch the first P prompt positions; run the rest teacher-forced. |
 | `--spec-corrupt N` | CLI | Replace every Nth draft with a wrong token, to test rejection. |
@@ -124,6 +124,8 @@ line gives actual reuse, which can still include a shorter shared prefix. The ch
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches of missed experts and no promotions, so the tier's placement is not moved by those two paths after load (the start, SSD reads, prompt staging and, on some models, KV growth are separate). A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. DeepSeek, ERNIE-5.5, Gemma 4, GLM-5.3-Flash, Hy4-flash and Mistral 5 read it; Flash-Next and Qwen4-35B-A3B do not (`--adapt-swaps 0` stops their swaps). Against `--reproducible`: [placement](placement.md). |
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
+
+Mistral 5 `--dump-routing` writes the 28 main MoE layers of each decode window, then the MTP layer of each draft step. A captured draft graph still fills the MTP buffers on replay. The host arms the dump after `draft_begin`, so serve mode records every draft step without a host-side capture on that replay.
 
 With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
 A prompt part containing media reports media rows, total tokens and wall time for the whole part,

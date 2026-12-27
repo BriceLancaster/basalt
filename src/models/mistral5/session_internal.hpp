@@ -463,6 +463,7 @@ private:
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
     int64_t lookups_ = 0;
+    int dump_draft_step_ = -1;   ///< --dump-routing: the MTP draft step being captured, or -1
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;

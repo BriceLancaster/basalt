@@ -13,6 +13,7 @@
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/routing_dump.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
@@ -142,6 +143,8 @@ public:
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
+    RoutingDump& routing_dump() { return dump_; }
+    const RoutingDump& routing_dump() const { return dump_; }
     /// --gpu-mode tensor: the experts split between the pair's cards and RAM (null otherwise).
     TpExpertStore* tp_experts() const { return tp_experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -305,6 +308,7 @@ private:
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
     mutable core::SharedKvPool kv_pool_[2];
+    RoutingDump dump_;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.

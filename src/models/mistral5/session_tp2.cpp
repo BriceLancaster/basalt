@@ -678,6 +678,8 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
                                              w.lat, LT, LT, E, rows, st);
                 bk::router_select(w.rlog, b.moe.bias, rows, ra, w.ids, w.rw, st);
             }
+            if (rank == 0 && m_.routing_dump().on())
+                m_.routing_dump().capture(b.moe.layer, rows, w.ids, w.rw, st);
             cudaEventRecord(fork_ev, st);
             cudaStreamWaitEvent(side, fork_ev, 0);
             if (rank == 0 && tp_ex->off_card()) {

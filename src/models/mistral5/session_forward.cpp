@@ -358,6 +358,12 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, ids, stream_);
     }
+    if (m_.routing_dump().on()) {
+        if (mw.layer >= 0 && mw.layer < g_.n_moe)
+            m_.routing_dump().capture(mw.layer, rows, ids, w.rw, stream_);
+        else if (dump_draft_step_ >= 0)
+            m_.routing_dump().capture_draft(dump_draft_step_, mw.layer, rows, ids, w.rw, stream_);
+    }
     return ids;
 }
 

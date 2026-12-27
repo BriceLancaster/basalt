@@ -85,6 +85,10 @@ public:
             tensor_link_mode() = value.text;
             return true;
         }
+        if (row.id == model::Flag::dump_routing) {
+            dump_routing_file() = value.text != nullptr ? value.text : "";
+            return true;
+        }
         return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

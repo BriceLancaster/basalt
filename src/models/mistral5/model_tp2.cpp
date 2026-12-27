@@ -937,6 +937,11 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!dump_routing_file().empty()) {
+        const int rows = std::max(window_rows(), kSoloRows);
+        if (!dump_.open(dump_routing_file(), pack_.geo.n_moe, pack_.geo.n_used, rows, kMaxDrafts, err))
+            return {model::Status::Error, "mistral5: " + err};
+    }
     auto s = make_session(*this, err);
     if (!s) return {model::Status::Error, "mistral5: " + err};
     sessions.push_back(std::move(s));
