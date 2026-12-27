@@ -138,18 +138,21 @@ class MockEngine:
             raise NativeRefused("unknown native session", "session_not_found")
         del self.native_sessions[sid]
 
-    def native_save(self, sid):
+    def native_save(self, sid, path: str):
         slot = self.native_sessions.get(sid)
         if slot is None:
             raise NativeRefused("unknown native session", "session_not_found")
         import json
         payload = json.dumps({"ids": slot["ids"], "n_ctx": slot["n_ctx"]}).encode()
-        return b"BSLTKV01" + payload
+        with open(path, "wb") as f:
+            f.write(b"BSLTKV01" + payload)
 
-    def native_load(self, sid, blob: bytes):
+    def native_load(self, sid, path: str):
         slot = self.native_sessions.get(sid)
         if slot is None:
             raise NativeRefused("unknown native session", "session_not_found")
+        with open(path, "rb") as f:
+            blob = f.read()
         if not blob.startswith(b"BSLTKV01") or len(blob) < 9:
             raise NativeRefused("size mismatch: truncated", "size_mismatch")
         import json

@@ -482,34 +482,13 @@ class EngineControl:
     def native_drop(self, sid):
         self._native_command(f"NSESSION DROP {sid}")
 
-    def native_save(self, sid) -> bytes:
-        import tempfile
-        fd, path = tempfile.mkstemp(prefix="basalt-ns-")
-        os.close(fd)
-        try:
-            self._native_command(f"NSESSION SAVE {sid} {path}")
-            with open(path, "rb") as f:
-                return f.read()
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    def native_save(self, sid, path: str):
+        """Writes the session's image to the file at `path`."""
+        self._native_command(f"NSESSION SAVE {sid} {path}")
 
-    def native_load(self, sid, blob: bytes):
-        import tempfile
-        fd, path = tempfile.mkstemp(prefix="basalt-ns-")
-        try:
-            os.write(fd, blob)
-        finally:
-            os.close(fd)
-        try:
-            self._native_command(f"NSESSION LOAD {sid} {path}")
-        finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+    def native_load(self, sid, path: str):
+        """Restores the session from the image in the file at `path`."""
+        self._native_command(f"NSESSION LOAD {sid} {path}")
 
     def native_infer(self, sid, prompt, max_tokens, stop, temperature, tok=None):
         if tok is None:
