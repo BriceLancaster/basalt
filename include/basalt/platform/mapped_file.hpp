@@ -54,11 +54,6 @@ public:
     /// no per-range release (its clean pages go back on pressure by themselves).
     uint64_t release(uint64_t off, uint64_t len) const;
 
-    /// Asks the OS to treat later faults of this view as random: no sequential read-ahead around a touched page.
-    /// Linux applies MADV_RANDOM to the mapping. Windows has no matching hint and does nothing. A hint, never an
-    /// error. Call it after a sequential load of the view, so that load still reads ahead.
-    void advise_random() const;
-
 private:
     void take(MappedFile& o) {
         data_ = o.data_; size_ = o.size_; file_size_ = o.file_size_; region_ = o.region_; region_bytes_ = o.region_bytes_;

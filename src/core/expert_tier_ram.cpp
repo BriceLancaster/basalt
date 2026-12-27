@@ -338,10 +338,6 @@ bool ExpertTier::attach(std::string& err) {
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
-    // File-homed experts stay on this read-only mapping. After the start's fill and the seed copies, later CPU misses
-    // fault one blob at a time: sequential read-ahead would pull neighbouring file bytes the unbuffered refill then
-    // reads again. Apply the random hint only once that fill is done, and only when some experts remain in the file.
-    if (homes_.file > 0 && file_.data() != nullptr) file_.advise_random();
     return true;
 }
 
