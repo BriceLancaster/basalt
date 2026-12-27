@@ -27,7 +27,7 @@ public:
     void capture(int layer, int rows, const int32_t* ids, const float* weights, cudaStream_t stream);
     /// The MTP layer of draft step `step` (one row, or `rows` rows of a batch draft). No-op when off.
     /// The device copies are recorded into a captured draft graph, so a later replay still fills the buffers.
-    void capture_draft(int step, int layer, int rows, const int32_t* ids, const float* weights, cudaStream_t stream);
+    void capture_draft(int step, int rows, const int32_t* ids, const float* weights, cudaStream_t stream);
     /// Host-side: a draft chain of `steps` steps and `rows` rows is in flight. Call after the chain is launched,
     /// including a CUDA graph replay, so flush does not depend on capture_draft running on the host.
     void arm_drafts(int steps, int rows, int layer);
