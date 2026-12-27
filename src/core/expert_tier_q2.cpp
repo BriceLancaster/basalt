@@ -72,6 +72,10 @@ bool ExpertTier::prepare_q2_ram(std::string& err) {
         kernels::cpu::NativeFmt f;
         if (!kernels::cpu::native_fmt(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, s_.n_embd, s_.n_ff, f, err, el.clamp)) return false;
         kernels::cpu::native_fmt_gateless(f, el.relu2);
+        f.up_row = f.gu_row = kernels::cpu::q2_ram_row_bytes(s_.n_embd);
+        f.d_row = kernels::cpu::q2_ram_row_bytes(s_.n_ff);
+        f.down_off = f.up_row * (size_t) s_.n_ff;
+        f.bytes = bytes;
         q2_bytes_[(size_t) l] = bytes;
         cpu_fmt_[(size_t) l] = f;
     }
@@ -107,7 +111,11 @@ bool ExpertTier::convert_ram_q2(std::string& err) {
                 if (ram_idx_[(size_t) l * n_expert_ + e] < 0) continue;
                 if (!fill_q2_ram(l, e, local)) {
                     if (failed.fetch_add(1) == 0) first_err = local;
+                    continue;
                 }
+                // The Q2_0 copy is in RAM. Drop the MXFP4 source pages so conversion does not keep the pack resident.
+                if (file_.data() != nullptr)
+                    file_.release(blob_off_at(l, e), blob_bytes_at(l, e));
             }
         });
     for (std::thread& w : workers) w.join();

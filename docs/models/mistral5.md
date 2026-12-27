@@ -83,8 +83,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card. `--ram-lowbit q2_0` stores the RAM-tier experts as Q2_0, so
-the same RAM holds more of them and fewer stay in the pack file. SSD-only experts stay the pack MXFP4 mapping.
+tier can give some experts a permanent home on the card. `--ram-lowbit q2_0` stores the RAM-tier experts as asymmetric
+2-bit blocks, so the same RAM holds more of them and fewer stay in the pack file. SSD-only experts stay the pack MXFP4 mapping.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.

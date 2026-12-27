@@ -7,8 +7,15 @@
 
 namespace basalt::kernels::cpu {
 
-/// Bytes of a gateless Q2_0 blob [up n_ff x n_embd | down n_embd x n_ff]. 0 when a width is not whole Q2_0 blocks.
+/// Bytes of a gateless RAM blob [up n_ff x n_embd | down n_embd x n_ff]. Each 64-weight block is
+/// fp16 min, fp16 scale, and 16 code bytes. 0 when a width is not whole 64-weight blocks.
 uint64_t q2_0_gateless_bytes(int64_t n_embd, int64_t n_ff);
+
+/// Row bytes of the RAM encoding for a width that is a multiple of 64.
+inline size_t q2_ram_row_bytes(int64_t n) { return n > 0 && n % 64 == 0 ? (size_t) (n / 64) * 20 : 0; }
+
+/// Dequantize one RAM row of `n` values into `y`.
+void q2_ram_to_float(const uint8_t* row, float* y, int64_t n);
 
 /// Bytes of the matching MXFP4 gateless blob. 0 when a width is not whole MXFP4 blocks.
 uint64_t mxfp4_gateless_bytes(int64_t n_embd, int64_t n_ff);
@@ -19,8 +26,8 @@ int ram_places_for_budget(uint64_t budget, uint64_t blob, int n_expert, bool spa
 /// True when a CPU expert is a Q2_0 RAM home. SSD-only experts stay MXFP4 and take no Q2_0 bytes.
 inline bool q2_cpu_ram_home(bool ram_lowbit, bool pinned) { return ram_lowbit && pinned; }
 
-/// Dequantize each MXFP4 row and quantize it as Q2_0. `src` is a gateless MXFP4 blob, `dst` a Q2_0 blob of
-/// `q2_0_gateless_bytes`. False with a reason when the geometry or the buffers do not match.
+/// Dequantize each MXFP4 row and quantize it as asymmetric 2-bit. `src` is a gateless MXFP4 blob, `dst` a
+/// RAM blob of `q2_0_gateless_bytes`. False with a reason when the geometry or the buffers do not match.
 bool mxfp4_to_q2_0_gateless(const uint8_t* src, uint8_t* dst, int64_t n_embd, int64_t n_ff, std::string& err);
 
 }  // namespace basalt::kernels::cpu

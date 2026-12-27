@@ -3,7 +3,10 @@
 #include "basalt/kernels/cpu/mxfp4_q2.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/q2_q8.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -70,14 +73,14 @@ int main() {
     const uint64_t mx = kernels::cpu::mxfp4_gateless_bytes(H, FF);
     const uint64_t q2 = kernels::cpu::q2_0_gateless_bytes(H, FF);
     check(mx == 3342336, "mistral5 MXFP4 blob is 3.1875 MiB");
-    check(q2 == 1769472, "mistral5 Q2_0 blob is 1.6875 MiB");
-    check(q2 * 9 < mx * 5, "Q2_0 blob is under 5/9 of MXFP4");
+    check(q2 == 1966080, "mistral5 RAM Q2 blob is 1.875 MiB");
+    check(q2 * 5 < mx * 3, "RAM Q2 blob is under 3/5 of MXFP4");
 
     const uint64_t budget = mx * 144;   // 143 MXFP4 places plus the spare
     const int mx_slots = kernels::cpu::ram_places_for_budget(budget, mx, 512, true);
     const int q2_slots = kernels::cpu::ram_places_for_budget(budget, q2, 512, true);
     check(q2_slots > mx_slots, "Q2_0 RAM holds more experts in the same budget");
-    check(q2_slots >= (int) ((double) mx_slots * 1.7), "Q2_0 RAM slot count scales by about 1.8x");
+    check(q2_slots >= (int) ((double) mx_slots * 1.6), "RAM Q2 slot count scales by about 1.7x");
     check(kernels::cpu::ram_places_for_budget(mx * 4, mx, 512, true) == 3, "spare place is reserved");
     check(kernels::cpu::ram_places_for_budget(q2 * 10, q2, 8, false) == 8, "places cap at n_expert");
 
@@ -87,6 +90,10 @@ int main() {
     kernels::cpu::native_fmt_gateless(mx_f, cap);
     check(kernels::cpu::native_fmt(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, H, FF, q2_f, err), "q2_0 native_fmt");
     kernels::cpu::native_fmt_gateless(q2_f, cap);
+    q2_f.up_row = q2_f.gu_row = kernels::cpu::q2_ram_row_bytes(H);
+    q2_f.d_row = kernels::cpu::q2_ram_row_bytes(FF);
+    q2_f.down_off = q2_f.up_row * (size_t) FF;
+    q2_f.bytes = (size_t) q2;
     check(mx_f.bytes == mx && q2_f.bytes == q2, "native_fmt bytes match the gateless sizes");
 
     std::mt19937 rng(7);
@@ -94,10 +101,9 @@ int main() {
     fill_mxfp4(mx_blob, mx_f, rng);
     check(kernels::cpu::mxfp4_to_q2_0_gateless(mx_blob.data(), q2_blob.data(), H, FF, err), err.c_str());
 
-    const auto* q2_tr = ggml_get_type_traits(GGML_TYPE_Q2_0);
     std::vector<float> mx_w((size_t) H), q2_w((size_t) H);
     ggml_get_type_traits(GGML_TYPE_MXFP4)->to_float(mx_blob.data(), mx_w.data(), H);
-    q2_tr->to_float(q2_blob.data(), q2_w.data(), H);
+    kernels::cpu::q2_ram_to_float(q2_blob.data(), q2_w.data(), H);
     double rel = 0, den = 0;
     for (int i = 0; i < (int) H; ++i) {
         const double d = (double) q2_w[(size_t) i] - mx_w[(size_t) i];
@@ -122,14 +128,14 @@ int main() {
     }
     const double out_rel = den2 > 0 ? std::sqrt(num / den2) : 0;
     std::printf("gateless expert Q2_0 vs MXFP4 cosine %.4f relative L2 %.4f\n", cs, out_rel);
-    check(cs > 0.65, "Q2_0 gateless expert cosine vs MXFP4");
+    check(cs > 0.74, "Q2_0 gateless expert cosine vs MXFP4");
     check(out_rel < 2.0, "Q2_0 gateless expert relative error vs MXFP4");
 
     // The Q2_0 CPU expert against a float reference of the converted weights.
     std::vector<float> U((size_t) FF * H), D((size_t) H * FF), y_ref((size_t) H);
-    for (int64_t r = 0; r < FF; ++r) q2_tr->to_float(q2_blob.data() + (size_t) r * q2_f.up_row, U.data() + (size_t) r * H, H);
+    for (int64_t r = 0; r < FF; ++r) kernels::cpu::q2_ram_to_float(q2_blob.data() + (size_t) r * q2_f.up_row, U.data() + (size_t) r * H, H);
     for (int64_t r = 0; r < H; ++r)
-        q2_tr->to_float(q2_blob.data() + q2_f.down_off + (size_t) r * q2_f.d_row, D.data() + (size_t) r * FF, FF);
+        kernels::cpu::q2_ram_to_float(q2_blob.data() + q2_f.down_off + (size_t) r * q2_f.d_row, D.data() + (size_t) r * FF, FF);
     std::vector<double> h((size_t) FF);
     for (int64_t r = 0; r < FF; ++r) {
         double u = 0;
@@ -198,6 +204,42 @@ int main() {
     pool.run_split_multi_native(mx_f, jobs, 2);
     check(cosine(y_ssd_pool.data(), y_mx.data(), (int) H) > 0.999, "mixed batch SSD job matches MXFP4");
     check(cosine(y_ram_pool.data(), y_q2.data(), (int) H) > 0.999, "mixed batch RAM job matches Q2_0");
+
+    // SIMD Q2_0 rows against the ggml Q8_0 dot, then a short expert microbench.
+    {
+        std::vector<uint8_t> act(q2_f.act_bytes);
+        kernels::cpu::native_quant_act(q2_f, x.data(), act.data());
+        std::vector<float> w((size_t) H), a((size_t) H);
+        kernels::cpu::q2_ram_to_float(q2_blob.data(), w.data(), H);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(act.data(), a.data(), H);
+        double ref = 0;
+        for (int i = 0; i < (int) H; ++i) ref += (double) w[(size_t) i] * a[(size_t) i];
+        float simd_y = 0.f;
+        float* outp = &simd_y;
+        const void* ap = act.data();
+        if (kernels::cpu::cpu_avx512_ok()) {
+            kernels::cpu::q2_q8_512_rows(q2_blob.data(), q2_f.up_row, (int) H, &ap, 1, &outp, 0, 1);
+            check(std::fabs(simd_y - (float) ref) < 2e-3f * (1.f + std::fabs((float) ref)), "AVX-512 RAM Q2 row matches dequant");
+        }
+        if (kernels::cpu::cpu_avx2_ok()) {
+            simd_y = 0.f;
+            kernels::cpu::q2_q8_256_rows(q2_blob.data(), q2_f.up_row, (int) H, &ap, 1, &outp, 0, 1);
+            check(std::fabs(simd_y - (float) ref) < 2e-3f * (1.f + std::fabs((float) ref)), "AVX2 RAM Q2 row matches dequant");
+        }
+    }
+    auto bench_ms = [&](const kernels::cpu::NativeFmt& f, const uint8_t* blob) {
+        std::vector<float> y((size_t) H);
+        for (int i = 0; i < 2; ++i) cpu_expert(f, blob, x.data(), y.data());
+        const int n = 12;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) cpu_expert(f, blob, x.data(), y.data());
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n;
+    };
+    const double mx_ms = bench_ms(mx_f, mx_blob.data());
+    const double q2_ms = bench_ms(q2_f, q2_blob.data());
+    std::printf("expert matvec MXFP4 %.3f ms, Q2_0 %.3f ms, Q2/MXFP4 %.2fx, cosine %.4f\n", mx_ms, q2_ms,
+                mx_ms > 0 ? q2_ms / mx_ms : 0, cs);
+    check(q2_ms < mx_ms * 2.0, "Q2_0 expert matvec is within 2x of MXFP4");
 
     if (g_fail) {
         std::fprintf(stderr, "%d checks failed\n", g_fail);
