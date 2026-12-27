@@ -234,7 +234,7 @@
 "  --expert-cache N|auto  keep N expert blobs resident in VRAM and compute their rows on the\n"
 "                       GPU.  Default auto with an expert profile.  auto = as many as fit in the VRAM\n"
 "                       left after the weights, the session and --vram-reserve-mib\n"
-"  --ram-lowbit off|q2_0  Mistral 5: store RAM-tier experts as Q2_0, requantized from the pack MXFP4.\n"
+"  --ram-lowbit off|q2_0  store gateless MXFP4 RAM-tier experts requantized to Q2_0.\n"
 "                       off (default): RAM keeps the pack bytes. q2_0 fits more experts in the same RAM;\n"
 "                       VRAM stays MXFP4, and a promotion reads the pack. Not with --gpu-mode tensor\n"
 "  --vram-reserve-mib N  VRAM left free on the primary GPU for graphs, scratch and the head when\n"
