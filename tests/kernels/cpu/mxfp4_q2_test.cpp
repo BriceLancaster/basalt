@@ -163,6 +163,42 @@ int main() {
     check(ram_idx[(size_t) incoming] < 0 && ram_idx[0] == cover, "promotion frees the RAM place for the demoted home");
     check(mx != q2, "VRAM promotion still copies the MXFP4 pack bytes, not the Q2_0 RAM blob");
 
+    // Mixed homes: RAM experts evaluate as Q2_0, SSD-only experts stay MXFP4 and take no Q2_0 bytes.
+    check(kernels::cpu::q2_cpu_ram_home(true, true), "a RAM home uses Q2_0");
+    check(!kernels::cpu::q2_cpu_ram_home(true, false), "an SSD-only expert stays MXFP4");
+    check(!kernels::cpu::q2_cpu_ram_home(false, true), "the default path does not switch formats");
+    const uint8_t* ssd_ptr = mx_blob.data();
+    const uint8_t* ram_ptr = q2_blob.data();
+    uint64_t ssd_q2_bytes = kernels::cpu::q2_cpu_ram_home(true, false) ? q2 : 0;
+    check(ssd_q2_bytes == 0, "SSD-only experts allocate zero Q2_0 RAM bytes");
+    check(ssd_ptr == mx_blob.data() && ram_ptr == q2_blob.data(), "SSD pointer stays the pack blob");
+    std::vector<float> y_ssd((size_t) H), y_ram((size_t) H);
+    cpu_expert(mx_f, ssd_ptr, x.data(), y_ssd.data());
+    cpu_expert(q2_f, ram_ptr, x.data(), y_ram.data());
+    check(cosine(y_ssd.data(), y_mx.data(), (int) H) > 0.999, "SSD-only expert evaluates on the MXFP4 path");
+    check(cosine(y_ram.data(), y_q2.data(), (int) H) > 0.999, "RAM-resident expert evaluates on the Q2_0 path");
+    check(mx_f.gu_act == q2_f.gu_act, "MXFP4 and Q2_0 share the Q8_0 activation format");
+
+    // One pool batch: RAM job on Q2_0, SSD job on the pack MXFP4 pointer, no extra Q2_0 copy.
+    kernels::cpu::ExpertPool pool(2);
+    alignas(64) uint8_t act[kernels::cpu::kNativeActBytes];
+    kernels::cpu::native_quant_act(q2_f, x.data(), act);
+    std::vector<float> y_ram_pool((size_t) H), y_ssd_pool((size_t) H);
+    kernels::cpu::ExpertJobMulti jobs[2] = {};
+    jobs[0].blob = ram_ptr;
+    jobs[0].fmt = &q2_f;
+    jobs[0].nt = 1;
+    jobs[0].nact[0] = act;
+    jobs[0].out[0] = y_ram_pool.data();
+    jobs[1].blob = ssd_ptr;
+    jobs[1].fmt = &mx_f;
+    jobs[1].nt = 1;
+    jobs[1].nact[0] = act;
+    jobs[1].out[0] = y_ssd_pool.data();
+    pool.run_split_multi_native(mx_f, jobs, 2);
+    check(cosine(y_ssd_pool.data(), y_mx.data(), (int) H) > 0.999, "mixed batch SSD job matches MXFP4");
+    check(cosine(y_ram_pool.data(), y_q2.data(), (int) H) > 0.999, "mixed batch RAM job matches Q2_0");
+
     if (g_fail) {
         std::fprintf(stderr, "%d checks failed\n", g_fail);
         return 1;

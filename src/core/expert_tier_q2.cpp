@@ -34,6 +34,11 @@ const kernels::cpu::NativeFmt& ExpertTier::cpu_fmt(int layer) const {
     return fmt_[(size_t) layer];
 }
 
+const kernels::cpu::NativeFmt& ExpertTier::cpu_fmt_at(int layer, int e) const {
+    if (kernels::cpu::q2_cpu_ram_home(s_.ram_lowbit, pinned(layer, e))) return cpu_fmt(layer);
+    return fmt_[(size_t) layer];
+}
+
 const uint8_t* ExpertTier::mxfp4_src(int layer, int e) const {
     if (file_.data() != nullptr) return file_.data() + blob_off_at(layer, e);
     return blob_of(layer, e);
@@ -70,7 +75,6 @@ bool ExpertTier::prepare_q2_ram(std::string& err) {
         q2_bytes_[(size_t) l] = bytes;
         cpu_fmt_[(size_t) l] = f;
     }
-    q2_scratch_.assign((size_t) n_layers_ * (size_t) n_expert_, {});
     if (!map_pack(err)) return false;
     return true;
 }
@@ -142,16 +146,9 @@ bool ExpertTier::convert_q2_reads(std::string& err) {
     return true;
 }
 
-const uint8_t* ExpertTier::cpu_blob(int layer, int e) {
-    if (!s_.ram_lowbit) return blob_of(layer, e);
-    if (pinned(layer, e)) return ram_ptr(layer, e);
-    const uint8_t* src = mxfp4_src(layer, e);
-    if (!src) return nullptr;
-    std::vector<uint8_t>& slot = q2_scratch_[(size_t) layer * n_expert_ + e];
-    slot.resize((size_t) ram_stride(layer));
-    std::string err;
-    if (!kernels::cpu::mxfp4_to_q2_0_gateless(src, slot.data(), s_.n_embd, s_.n_ff, err)) return nullptr;
-    return slot.data();
+const uint8_t* ExpertTier::cpu_blob(int layer, int e) const {
+    if (kernels::cpu::q2_cpu_ram_home(s_.ram_lowbit, pinned(layer, e))) return ram_ptr(layer, e);
+    return blob_of(layer, e);
 }
 
 }  // namespace basalt::core

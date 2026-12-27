@@ -160,15 +160,18 @@ struct TierExperts::Impl {
                 j = nj++;
                 jobs[(size_t) j] = cpu::ExpertJobMulti{};
                 jobs[(size_t) j].blob = blob[base + e];
+                jobs[(size_t) j].fmt = tier->ram_lowbit() ? &tier->cpu_fmt_at(layer, e) : nullptr;
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
-        const cpu::NativeFmt& f = tier->cpu_fmt(layer);
+        const cpu::NativeFmt& f = tier->fmt(layer);
+        const cpu::NativeFmt& qf = tier->ram_lowbit() ? tier->cpu_fmt(layer) : f;
+        const cpu::NativeFmt& af = (tier->ram_lowbit() && qf.gu_act == f.gu_act) ? qf : f;
         for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            if (quant[(size_t) r]) cpu::native_quant_act(af, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();

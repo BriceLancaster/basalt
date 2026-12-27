@@ -84,7 +84,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
 tier can give some experts a permanent home on the card. `--ram-lowbit q2_0` stores the RAM-tier experts as Q2_0, so
-the same RAM holds more of them and fewer stay in the pack file.
+the same RAM holds more of them and fewer stay in the pack file. SSD-only experts stay the pack MXFP4 mapping.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -223,7 +223,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   three identify a unique next numeric token. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
-- `--ram-lowbit off|q2_0`: off by default. `q2_0` stores RAM-tier experts as Q2_0 requantized from the pack MXFP4, so the same RAM holds more experts. VRAM stays MXFP4. A promotion or prompt copy reads the pack. Not with `--gpu-mode tensor`.
+- `--ram-lowbit off|q2_0`: off by default. `q2_0` stores RAM-tier experts as Q2_0 requantized from the pack MXFP4, so the same RAM holds more experts. VRAM stays MXFP4. SSD-only experts stay the pack MXFP4. A promotion or prompt copy reads the pack. Not with `--gpu-mode tensor`.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

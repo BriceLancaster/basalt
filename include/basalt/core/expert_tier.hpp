@@ -443,8 +443,10 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
     /// CPU expert format: Q2_0 when the RAM tier stores Q2_0, else `fmt`.
     const kernels::cpu::NativeFmt& cpu_fmt(int layer) const;
-    /// Host bytes the CPU pool computes: Q2_0 RAM when that tier is on, else `host_blob`.
-    const uint8_t* cpu_blob(int layer, int e);
+    /// CPU format of one expert: Q2_0 for a RAM home when `ram_lowbit`, else the pack MXFP4 format.
+    const kernels::cpu::NativeFmt& cpu_fmt_at(int layer, int e) const;
+    /// Host bytes the CPU pool computes: Q2_0 RAM for a RAM home, else the pack MXFP4 mapping. No extra copy.
+    const uint8_t* cpu_blob(int layer, int e) const;
     bool ram_lowbit() const;
 
     /// The VRAM slots open now, every layer's.
@@ -788,7 +790,6 @@ private:
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::vector<kernels::cpu::NativeFmt> cpu_fmt_;  ///< [layer] Q2_0 CPU format when ram_lowbit
     std::vector<uint64_t> q2_bytes_;                ///< [layer] Q2_0 RAM blob bytes when ram_lowbit
-    std::vector<std::vector<uint8_t>> q2_scratch_;  ///< [layer * n_expert + e] file-only Q2_0 scratch
     std::vector<std::vector<uint8_t>> q2_read_mx_;  ///< MXFP4 staging for a Q2_0 RAM refill
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_
