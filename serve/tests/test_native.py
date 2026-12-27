@@ -1,13 +1,17 @@
 """Native session HTTP API: create, infer, save, load, drop, geometry, size mismatch, window overflow."""
 import json
+import os
 import queue
+import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
+from serve import handler_native
 from serve.engine.errors import NativeRefused
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
@@ -134,6 +138,33 @@ class NativeApi(unittest.TestCase):
         self.assertEqual(refused("PUT", f"{path}/state", b"XXXX"), (409, "size_mismatch"))
         self.call("POST", "/v1/native/sessions", {})
         self.assertEqual(refused("POST", "/v1/native/sessions", {}), (429, "no_free_slot"))
+
+
+    def test_an_export_and_an_import_take_the_same_size(self):
+        sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
+        self.call("POST", f"/v1/native/sessions/{sid}/infer", {"prompt": "ask", "max_tokens": 4})
+        path = f"/v1/native/sessions/{sid}/state"
+        blob = self.call("GET", path)[2]
+        with mock.patch.object(handler_native, "NATIVE_STATE_MAX", len(blob)), \
+                mock.patch.object(handler_native, "COPY_BYTES", 7):
+            self.assertEqual(self.call("GET", path)[2], blob)
+            self.assertEqual(self.call("PUT", path, blob, content_type="application/octet-stream")[0], 204)
+        with mock.patch.object(handler_native, "NATIVE_STATE_MAX", len(blob) - 1):
+            for call in (("GET", path), ("PUT", path, blob)):
+                status, _, raw = self.call(*call)
+                self.assertEqual((status, json.loads(raw)["error"]["code"]), (413, "state_too_large"), call[0])
+        self.assertEqual(self.call("GET", path)[2], blob)     # the session is as it was
+
+    def test_no_image_is_left_on_disk(self):
+        sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
+        path = f"/v1/native/sessions/{sid}/state"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
+            blob = self.call("GET", path)[2]
+            self.call("PUT", path, blob)
+            self.call("PUT", path, b"XXXX")
+            self.call("GET", "/v1/native/sessions/gone/state")
+            self.httpd.shutdown()
+            self.assertEqual(os.listdir(tmp), [])
 
 
 class NativeLines(unittest.TestCase):

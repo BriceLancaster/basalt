@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import shutil
+import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 from serve.engine.errors import ClientGone, EngineDied, EngineError, NativeRefused
@@ -11,13 +14,15 @@ from serve.prompt import ContextOverflow
 
 WINDOW_EXCEEDED = "WINDOW_EXCEEDED"
 SIZE_MISMATCH = "size mismatch"
-NATIVE_STATE_MAX = 2 << 30
+NATIVE_STATE_MAX = 32 << 30                     # one session image, exported or imported
+COPY_BYTES = 1 << 20
 OWNER = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 # The status of each `error.code`. `state_not_held` is no 404 or 503: the session is there, and its next reply brings the
 # state back.
 STATUS = {"invalid_request": 400, "bad_request": 400, "window_exceeded": 400, "model_not_found": 404,
-          "session_not_found": 404, "session_exists": 409, "size_mismatch": 409, "no_free_slot": 429,
-          "state_not_held": 500, "engine_error": 500, "not_supported": 501, "engine_unavailable": 503}
+          "session_not_found": 404, "session_exists": 409, "size_mismatch": 409, "state_too_large": 413,
+          "no_free_slot": 429, "state_not_held": 500, "engine_error": 500, "not_supported": 501,
+          "engine_unavailable": 503}
 
 
 class NativeError(Exception):
@@ -26,11 +31,29 @@ class NativeError(Exception):
         self.code = code
 
 
+def check_state_size(size: int) -> None:
+    """Refuses an image past NATIVE_STATE_MAX, on its way out as on its way in: what is exported can be imported."""
+    if size > NATIVE_STATE_MAX:
+        raise NativeError("state_too_large", f"the session image takes {size} bytes, more than the {NATIVE_STATE_MAX} "
+                                             "an export or import may hold")
+
+
+@contextlib.contextmanager
+def state_file():
+    """The path of an empty file for one session image, removed at the end."""
+    fd, path = tempfile.mkstemp(prefix="basalt-ns-")
+    os.close(fd)
+    try:
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+
+
 class NativeRoutes:
     """Handler methods for `/v1/native/*` and the page's static files."""
 
     def _static(self, path: str) -> None:
-        import os
         from serve.handler import ROOT
         if path.startswith("/fonts/"):
             name = path[len("/fonts/"):]
@@ -85,14 +108,7 @@ class NativeRoutes:
                 return self._json(200, {"sessions": self._native_engine().native_list()})
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "state":
-                with self._native_turn() as engine:
-                    blob = engine.native_save(parts[4])
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(blob)))
-                self.end_headers()
-                self.wfile.write(blob)
-                return
+                return self._native_get_state(parts[4])
             self._json(404, {"error": {"message": "not found"}})
         except ClientGone:                               # it left while queued
             pass
@@ -129,25 +145,39 @@ class NativeRoutes:
         except Exception as e:
             self._native_fail(e)
 
+    def _native_get_state(self, sid: str):
+        with state_file() as path:
+            with self._native_turn() as engine:
+                engine.native_save(sid, path)
+            size = os.path.getsize(path)
+            check_state_size(size)
+            with open(path, "rb") as f:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                shutil.copyfileobj(f, self.wfile, COPY_BYTES)
+
     def _native_put_state(self, path: str):
         sid = path.split("/")[4]
         try:
-            body = self._native_bytes()
-        except BadBody as e:
-            if e.status in (400, 413):
-                return self._native_fail(NativeError("size_mismatch", f"{SIZE_MISMATCH}: truncated"))
-            return self._json(e.status, {"error": {"code": "invalid_request", "message": str(e)}})
-        try:
-            with self._native_turn() as engine:
-                engine.native_load(sid, body)
+            with state_file() as image:
+                self._native_body_to(image)
+                with self._native_turn() as engine:
+                    engine.native_load(sid, image)
             self.send_response(204)
             self.end_headers()
+        except BadBody as e:
+            if e.status == 400:
+                return self._native_fail(NativeError("size_mismatch", f"{SIZE_MISMATCH}: truncated"))
+            self._json(e.status, {"error": {"code": "invalid_request", "message": str(e)}})
         except ClientGone:                               # it left while queued
             pass
         except Exception as e:
             self._native_fail(e)
 
-    def _native_bytes(self) -> bytes:
+    def _native_body_to(self, path: str) -> None:
+        """The request body into the file at `path`."""
         try:
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
@@ -155,11 +185,15 @@ class NativeRoutes:
         if length < 0:
             raise BadBody(400, "invalid Content-Length")
         if length > NATIVE_STATE_MAX:
-            raise BadBody(413, "the request body is larger than the native state limit")
-        body = self._read(length)
-        if len(body) != length:
-            raise BadBody(400, "the request body ended before Content-Length bytes arrived")
-        return body
+            self._drain_body()
+        check_state_size(length)
+        with open(path, "wb") as f:
+            while length > 0:
+                piece = self._read(min(length, COPY_BYTES))
+                if not piece:
+                    raise BadBody(400, "the request body ended before Content-Length bytes arrived")
+                f.write(piece)
+                length -= len(piece)
 
     def _native_infer(self, sid: str, req: dict) -> dict:
         prompt = req.get("prompt")

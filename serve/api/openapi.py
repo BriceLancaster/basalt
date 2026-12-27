@@ -357,9 +357,9 @@ def _paths() -> dict:
                                                                 "ControlRequest")},
         "/v1/native/sessions/{session_id}/state": {
             "get": {"tags": ["Native"], "summary": "export a native session image", "operationId": "nativeSave",
-                    "responses": {"200": {"description": "BSLTKV01 bytes"}}},
+                    "responses": {"200": {"description": "BSLTKV01 bytes"}, "413": _err()}},
             "put": {"tags": ["Native"], "summary": "import a native session image", "operationId": "nativeLoad",
-                    "responses": {"204": {"description": "restored"}, "409": _err()}}},
+                    "responses": {"204": {"description": "restored"}, "409": _err(), "413": _err()}}},
         "/v1/native/geometry": {"get": {"tags": ["Native"], "summary": "measured native geometry",
                                         "operationId": "nativeGeometry",
                                         "parameters": [{"name": "model", "in": "query", "schema": {"type": "string"}}],
