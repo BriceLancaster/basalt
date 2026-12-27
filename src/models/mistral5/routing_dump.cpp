@@ -63,7 +63,7 @@ void RoutingDump::capture(int layer, int rows, const int32_t* ids, const float* 
     }
 }
 
-void RoutingDump::capture_draft(int step, int layer, int rows, const int32_t* ids, const float* weights,
+void RoutingDump::capture_draft(int step, int rows, const int32_t* ids, const float* weights,
                                 cudaStream_t stream) {
     if (file_ == nullptr || draft_ids_d_ == nullptr || ids == nullptr || weights == nullptr || step < 0 ||
         step >= draft_steps_ || rows < 1 || rows > rows_cap_)

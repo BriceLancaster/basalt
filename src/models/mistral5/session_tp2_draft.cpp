@@ -78,7 +78,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
                                      w.lat, LT, LT, E, 1, st);
         bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
         if (rank == 0 && m_.routing_dump().on())
-            m_.routing_dump().capture_draft(j, mt.moe.layer, 1, w.ids, w.rw, st);
+            m_.routing_dump().capture_draft(j, 1, w.ids, w.rw, st);
         cudaEventRecord(fork_ev, st);
         cudaStreamWaitEvent(side, fork_ev, 0);
         {

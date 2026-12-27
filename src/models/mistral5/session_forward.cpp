@@ -362,7 +362,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         if (mw.layer >= 0 && mw.layer < g_.n_moe)
             m_.routing_dump().capture(mw.layer, rows, ids, w.rw, stream_);
         else if (dump_draft_step_ >= 0)
-            m_.routing_dump().capture_draft(dump_draft_step_, mw.layer, rows, ids, w.rw, stream_);
+            m_.routing_dump().capture_draft(dump_draft_step_, rows, ids, w.rw, stream_);
     }
     return ids;
 }
