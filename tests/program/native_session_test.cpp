@@ -141,8 +141,10 @@ struct Engine {
     Pool pool;
     std::unique_ptr<SessionRuntime> rt;
 
-    explicit Engine(int slots, int64_t room = 1 << 20) {
+    explicit Engine(int slots, int64_t room = 1 << 20, const std::string& pack = {}) {
         pool.room = room;
+        opts.model = pack;
+        if (!pack.empty()) CHECK(file.open(pack, err, true));
         opts.batch = slots;
         opts.max_context = 4096;
         started.model = std::make_unique<TokenModel>();
@@ -194,6 +196,46 @@ struct Engine {
         return image.ids;
     }
 };
+
+/// A pack of two sections in `parts` files (1 or 2) of `dir`; `weights` fills the hash its table records for `dense`.
+/// Returns the first file's path.
+std::string write_pack(const std::filesystem::path& dir, const std::string& stem, uint8_t weights, int parts = 1) {
+    using namespace basalt::core;
+    std::filesystem::create_directories(dir);
+    SectionEntry meta{}, dense{};
+    std::memcpy(meta.name, "meta", 4);
+    std::memcpy(dense.name, "dense", 5);
+    meta.offset = kSectionAlign;
+    dense.offset = parts == 1 ? 2 * kSectionAlign : kSectionAlign;
+    meta.bytes = dense.bytes = 16;
+    std::memset(meta.sha256, 1, sizeof meta.sha256);
+    std::memset(dense.sha256, weights, sizeof dense.sha256);
+    dense.part = (uint8_t) (parts - 1);
+    std::string first;
+    for (int k = 0; k < parts; ++k) {
+        const std::vector<SectionEntry> own = k == 0 ? std::vector<SectionEntry>{meta, dense} : std::vector<SectionEntry>{dense};
+        const uint64_t bytes = (parts == 1 ? 2 : 1) * kSectionAlign + 16;
+        std::string raw((size_t) bytes, '\0');
+        FileHeader h{};
+        std::memcpy(h.magic, kModelMagic, sizeof h.magic);
+        h.version = kModelVersion;
+        h.n_sections = (uint32_t) own.size();
+        h.file_bytes = bytes;
+        h.part = (uint8_t) k;
+        h.extra_parts = (uint8_t) (parts - 1);
+        std::memcpy(raw.data(), &h, sizeof h);
+        std::memcpy(raw.data() + sizeof h, own.data(), own.size() * sizeof(SectionEntry));
+        if (k == 0 && parts == 2) {
+            PartEntry later{};
+            later.bytes = bytes;
+            std::memcpy(raw.data() + sizeof h + own.size() * sizeof(SectionEntry), &later, sizeof later);
+        }
+        const std::string path = (dir / (stem + (parts == 1 ? "" : k == 0 ? "-01" : "-02") + ".basalt")).string();
+        std::ofstream(path, std::ios::binary).write(raw.data(), (std::streamsize) raw.size());
+        if (k == 0) first = path;
+    }
+    return first;
+}
 
 const std::string kFirst = "INFER a 8" + Engine::words(100, 200);
 const std::string kSecond = "INFER a 8" + Engine::words(300, 20);
@@ -268,6 +310,43 @@ void test_a_load_ends_the_chat_in_its_slot() {
     CHECK(g.ids("a") == undisturbed());
 }
 
+void test_a_save_belongs_to_the_contents_of_its_pack() {
+    const auto dir = std::filesystem::temp_directory_path() / "basalt_native_session_packs";
+    std::filesystem::remove_all(dir);
+    const std::string home = write_pack(dir / "a", "m", 7);
+    const std::string image = (dir / "image.kv").string();
+    std::vector<int32_t> first;
+    {
+        Engine g(1, 1 << 20, home);
+        g.native("CREATE a 2048");
+        g.native(kFirst);
+        first = g.ids("a");
+        g.native("SAVE a " + image);
+    }
+    CHECK(!first.empty());
+    const auto loaded = [&](const std::string& pack, const std::string& from) {
+        Engine g(1, 1 << 20, pack);
+        g.native("CREATE a 2048");
+        g.native("LOAD a " + from);
+        const auto ids = g.ids("a");
+        g.native(kSecond);   // the session answers whether or not it took the image
+        CHECK(g.ids("a").size() >= ids.size() + 20);
+        if (!ids.empty()) CHECK(g.ids("a") == undisturbed());
+        return ids;
+    };
+    CHECK(loaded(home, image) == first);
+    CHECK(loaded(write_pack(dir / "b", "renamed", 7), image) == first);     // moved and renamed
+    CHECK(loaded(write_pack(dir / "c", "m", 7, 2), image) == first);        // the same sections in two files
+    CHECK(loaded(write_pack(dir / "a", "m", 8), image).empty());            // other weights, same path and size
+    write_pack(dir / "a", "m", 7);
+    std::fstream old(image, std::ios::binary | std::ios::in | std::ios::out);
+    old.seekp(8);
+    old.put(1);
+    old.close();
+    CHECK(loaded(home, image).empty());                                     // an image of format version 1
+    std::filesystem::remove_all(dir);
+}
+
 void test_a_failed_reply_leaves_the_session_as_it_was(bool chat_before) {
     Engine g(1);
     g.native("CREATE a 2048");
@@ -320,6 +399,7 @@ int main() {
     test_a_chat_goes_on_after_a_reply();
     test_tokens_are_read_again_without_a_copy();
     test_a_load_ends_the_chat_in_its_slot();
+    test_a_save_belongs_to_the_contents_of_its_pack();
     test_a_failed_reply_leaves_the_session_as_it_was(false);
     test_a_failed_reply_leaves_the_session_as_it_was(true);
     test_each_slot_keeps_its_own_session();
