@@ -14,6 +14,10 @@ uint64_t q2_0_gateless_bytes(int64_t n_embd, int64_t n_ff);
 /// Row bytes of the RAM encoding for a width that is a multiple of 64.
 inline size_t q2_ram_row_bytes(int64_t n) { return n > 0 && n % 64 == 0 ? (size_t) (n / 64) * 20 : 0; }
 
+/// Whether this host has a kernel for the RAM encoding (AVX2 or AVX-512); false with a reason. No other dot product
+/// reads its 20-byte blocks: ggml's Q2_0 blocks are 18 bytes.
+bool q2_ram_host_ok(std::string& err);
+
 /// Dequantize one RAM row of `n` values into `y`.
 void q2_ram_to_float(const uint8_t* row, float* y, int64_t n);
 

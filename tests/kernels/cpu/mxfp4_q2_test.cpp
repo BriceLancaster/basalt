@@ -86,6 +86,12 @@ int main() {
 
     kernels::cpu::NativeFmt mx_f, q2_f;
     std::string err;
+    // A host without a kernel for the RAM encoding (Arm64) refuses the flag, so its Q2_0 outputs are not checked.
+    const bool runs = kernels::cpu::q2_ram_host_ok(err);
+    check(runs == kernels::cpu::cpu_avx2_ok(), "the flag runs exactly where a kernel reads the RAM encoding");
+    check(runs || !err.empty(), "a refusal gives its reason");
+    if (!runs) std::printf("refused on this host: %s\n", err.c_str());
+    err.clear();
     check(kernels::cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, mx_f, err), "mxfp4 native_fmt");
     kernels::cpu::native_fmt_gateless(mx_f, cap);
     check(kernels::cpu::native_fmt(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, H, FF, q2_f, err), "q2_0 native_fmt");
@@ -128,8 +134,8 @@ int main() {
     }
     const double out_rel = den2 > 0 ? std::sqrt(num / den2) : 0;
     std::printf("gateless expert Q2_0 vs MXFP4 cosine %.4f relative L2 %.4f\n", cs, out_rel);
-    check(cs > 0.74, "Q2_0 gateless expert cosine vs MXFP4");
-    check(out_rel < 2.0, "Q2_0 gateless expert relative error vs MXFP4");
+    check(!runs || cs > 0.74, "Q2_0 gateless expert cosine vs MXFP4");
+    check(!runs || out_rel < 2.0, "Q2_0 gateless expert relative error vs MXFP4");
 
     // The Q2_0 CPU expert against a float reference of the converted weights.
     std::vector<float> U((size_t) FF * H), D((size_t) H * FF), y_ref((size_t) H);
@@ -150,7 +156,7 @@ int main() {
     }
     const double cs_ref = cosine(y_q2.data(), y_ref.data(), (int) H);
     std::printf("Q2_0 CPU expert vs converted-weight float reference cosine %.4f\n", cs_ref);
-    check(cs_ref > 0.99, "Q2_0 CPU expert matches the converted-weight float reference");
+    check(!runs || cs_ref > 0.99, "Q2_0 CPU expert matches the converted-weight float reference");
 
     // Slot bookkeeping: a RAM table of Q2_0 places, one eviction, one promotion source stays MXFP4-sized.
     constexpr int NE = 8, cover = 5;
@@ -182,7 +188,7 @@ int main() {
     cpu_expert(mx_f, ssd_ptr, x.data(), y_ssd.data());
     cpu_expert(q2_f, ram_ptr, x.data(), y_ram.data());
     check(cosine(y_ssd.data(), y_mx.data(), (int) H) > 0.999, "SSD-only expert evaluates on the MXFP4 path");
-    check(cosine(y_ram.data(), y_q2.data(), (int) H) > 0.999, "RAM-resident expert evaluates on the Q2_0 path");
+    check(!runs || cosine(y_ram.data(), y_q2.data(), (int) H) > 0.999, "RAM-resident expert evaluates on the Q2_0 path");
     check(mx_f.gu_act == q2_f.gu_act, "MXFP4 and Q2_0 share the Q8_0 activation format");
 
     // One pool batch: RAM job on Q2_0, SSD job on the pack MXFP4 pointer, no extra Q2_0 copy.
@@ -203,7 +209,7 @@ int main() {
     jobs[1].out[0] = y_ssd_pool.data();
     pool.run_split_multi_native(mx_f, jobs, 2);
     check(cosine(y_ssd_pool.data(), y_mx.data(), (int) H) > 0.999, "mixed batch SSD job matches MXFP4");
-    check(cosine(y_ram_pool.data(), y_q2.data(), (int) H) > 0.999, "mixed batch RAM job matches Q2_0");
+    check(!runs || cosine(y_ram_pool.data(), y_q2.data(), (int) H) > 0.999, "mixed batch RAM job matches Q2_0");
 
     // SIMD Q2_0 rows against the ggml Q8_0 dot, then a short expert microbench.
     {
@@ -239,7 +245,7 @@ int main() {
     const double q2_ms = bench_ms(q2_f, q2_blob.data());
     std::printf("expert matvec MXFP4 %.3f ms, Q2_0 %.3f ms, Q2/MXFP4 %.2fx, cosine %.4f\n", mx_ms, q2_ms,
                 mx_ms > 0 ? q2_ms / mx_ms : 0, cs);
-    check(q2_ms < mx_ms * 2.0, "Q2_0 expert matvec is within 2x of MXFP4");
+    check(!runs || q2_ms < mx_ms * 2.0, "Q2_0 expert matvec is within 2x of MXFP4");
 
     // A 203-token prompt stays on decode windows when experts are off the card (chunk_from 320).
     // RAM Q2 window prefill computes those experts from the RAM copy, not by re-reading the pack.

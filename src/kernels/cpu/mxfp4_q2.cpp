@@ -3,6 +3,7 @@
 
 #include "basalt/ggml/ggml.h"
 
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/q2_q8.hpp"
 
 #include <algorithm>
@@ -11,6 +12,12 @@
 #include <vector>
 
 namespace basalt::kernels::cpu {
+
+bool q2_ram_host_ok(std::string& err) {
+    if (cpu_avx2_ok()) return true;
+    err = "--ram-lowbit q2_0 needs an x86-64 CPU with AVX2";
+    return false;
+}
 
 uint64_t mxfp4_gateless_bytes(int64_t n_embd, int64_t n_ff) {
     if (n_embd <= 0 || n_ff <= 0 || n_embd % 32 || n_ff % 32) return 0;

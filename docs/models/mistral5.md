@@ -223,7 +223,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   three identify a unique next numeric token. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
-- `--ram-lowbit off|q2_0`: off by default. `q2_0` stores RAM-tier experts as Q2_0 requantized from the pack MXFP4, so the same RAM holds more experts. VRAM stays MXFP4. SSD-only experts stay the pack MXFP4. A short prompt on decode windows does not refill those experts into RAM. A promotion or prompt copy reads the pack. Not with `--gpu-mode tensor`.
+- `--ram-lowbit off|q2_0`: off by default. `q2_0` stores RAM-tier experts as Q2_0 requantized from the pack MXFP4, so the same RAM holds more experts. VRAM stays MXFP4. SSD-only experts stay the pack MXFP4. A short prompt on decode windows does not refill those experts into RAM. A promotion or prompt copy reads the pack. Not with `--gpu-mode tensor`. Needs an x86-64 CPU with AVX2; an Arm64 machine refuses it.
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

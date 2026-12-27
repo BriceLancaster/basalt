@@ -67,6 +67,10 @@ bool ExpertTier::map_pack(std::string& err) {
 
 bool ExpertTier::prepare_q2_ram(std::string& err) {
     if (!s_.ram_lowbit) return true;
+    if (!kernels::cpu::q2_ram_host_ok(err)) {
+        err = s_.name + ": " + err;
+        return false;
+    }
     q2_bytes_.assign((size_t) n_layers_, 0);
     cpu_fmt_.assign((size_t) n_layers_, {});
     for (int l = 0; l < n_layers_; ++l) {
