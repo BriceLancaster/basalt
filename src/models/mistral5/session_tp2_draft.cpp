@@ -268,6 +268,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                         cudaMemcpyDeviceToHost, stream_);
     }
     ds_.pending = n;
+    if (steps > 0 && m_.mtp(0)) m_.routing_dump().arm_drafts(steps, 1, m_.mtp(0)->moe.layer);
     // Overlap main-layer expert table rebuild and copy-stream H2D behind the draft chain.
     if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err)) {
         ds_.pending = 0;
@@ -290,7 +291,7 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
         return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
     }
     if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: tensor-mode drafter: " + err}; }
-    if (std::string err; m_.routing_dump().on() && !m_.routing_dump().flush_drafts(ds_.pending, err)) {
+    if (std::string err; m_.routing_dump().on() && !m_.routing_dump().flush_drafts(err)) {
         ds_.pending = 0;
         return {model::Status::Error, "mistral5: " + err};
     }

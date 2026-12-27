@@ -26,12 +26,16 @@ public:
     /// Device to device: this layer's ids and weights of `rows` rows into the window buffers. No-op when off.
     void capture(int layer, int rows, const int32_t* ids, const float* weights, cudaStream_t stream);
     /// The MTP layer of draft step `step` (one row, or `rows` rows of a batch draft). No-op when off.
+    /// The device copies are recorded into a captured draft graph, so a later replay still fills the buffers.
     void capture_draft(int step, int layer, int rows, const int32_t* ids, const float* weights, cudaStream_t stream);
+    /// Host-side: a draft chain of `steps` steps and `rows` rows is in flight. Call after the chain is launched,
+    /// including a CUDA graph replay, so flush does not depend on capture_draft running on the host.
+    void arm_drafts(int steps, int rows, int layer);
 
     /// After the window has synced: host copies and writes one record per row per captured layer.
     bool flush(int rows, std::string& err);
-    /// After the drafter has synced: writes the captured draft steps.
-    bool flush_drafts(int steps, std::string& err);
+    /// After the drafter has synced: writes the armed draft steps. A second call before the next arm is a no-op.
+    bool flush_drafts(std::string& err);
 
     void close();
 
@@ -39,7 +43,7 @@ private:
     bool write_row(int layer, const int32_t* ids, const float* weights, std::string& err);
 
     std::FILE* file_ = nullptr;
-    int layers_ = 0, k_ = 0, rows_cap_ = 0, draft_steps_ = 0, draft_layer_ = -1, draft_rows_ = 0;
+    int layers_ = 0, k_ = 0, rows_cap_ = 0, draft_steps_ = 0, draft_layer_ = -1, draft_rows_ = 0, draft_armed_ = 0;
     int32_t* ids_d_ = nullptr;
     float* w_d_ = nullptr;
     int32_t* draft_ids_d_ = nullptr;

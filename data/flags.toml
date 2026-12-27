@@ -158,7 +158,7 @@ dump-residual.help = "write the final R (hc x n_embd, f32) for head bisection"
 dump-residual.doc = {binary = "CLI", text = "Write residual or head inputs as f32, for bisecting."}
 dump-routing.flag = {value = "PATH", type = "string", models = ["qwen4exp", "mistral5"], by_hand = true}
 dump-routing.help = "write the routed expert ids and weights per layer per position"
-dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path."}
+dump-routing.doc = {binary = "CLI", text = "Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path, including one MTP record per draft step. Draft CUDA graphs replay the device copies; the host arms the dump after each draft launch."}
 no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
