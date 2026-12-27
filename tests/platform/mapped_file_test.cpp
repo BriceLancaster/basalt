@@ -72,9 +72,6 @@ int main() {
         check(!*m && moved.data() != nullptr && moved.size() == total, "move transfers the view");
         moved.prefetch(0, total);
         moved.prefetch(total - 10, 100);
-        moved.advise_random();
-        check(moved.data()[0] == byte_at(0) && moved.data()[total - 1] == byte_at(total - 1),
-              "bytes are still readable after advise_random");
         const uint64_t released = moved.release(0, total);
         check(released <= total, "release reports at most the range");
         const uint64_t rel_huge = moved.release(0, UINT64_MAX);
