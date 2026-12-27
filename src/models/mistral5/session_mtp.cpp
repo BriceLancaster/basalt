@@ -145,6 +145,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                           (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
                           stream_);
     }
+    if (m_.mtp()) m_.routing_dump().arm_drafts(most, rows, m_.mtp()->moe.layer);
     return {};
 }
 
@@ -242,6 +243,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
+    if (m_.mtp()) m_.routing_dump().arm_drafts(n, 1, m_.mtp()->moe.layer);
     return {};
 }
 
@@ -253,7 +255,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    if (m_.routing_dump().on() && !m_.routing_dump().flush_drafts(ds_.pending, err))
+    if (m_.routing_dump().on() && !m_.routing_dump().flush_drafts(err))
         return {model::Status::Error, "mistral5: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {

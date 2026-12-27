@@ -147,7 +147,7 @@
     "yarn-beta-slow": {"type": ["string", "number"], "description": "Flash-Next and Qwen3.8-27B. YaRN parameters, as in llama.cpp."},
     "greedy": {"type": "boolean", "description": "Argmax decoding."},
     "dump-residual": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
-    "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path."},
+    "dump-routing": {"type": ["string", "number"], "description": "Routed expert ids and weights per layer and position. Mistral 5 writes the same records on the serve path, including one MTP record per draft step. Draft CUDA graphs replay the device copies; the host arms the dump after each draft launch."},
     "no-capture": {"type": "boolean", "description": "Run layers directly, not as graphs. Needs `--no-pool`."},
     "vision-external": {"type": "boolean", "description": "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."},
     "no-prompt-skip": {"type": "boolean", "description": "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"},

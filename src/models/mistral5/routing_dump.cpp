@@ -75,8 +75,13 @@ void RoutingDump::capture_draft(int step, int layer, int rows, const int32_t* id
         cudaGetLastError();
         return;
     }
-    draft_layer_ = layer;
+}
+
+void RoutingDump::arm_drafts(int steps, int rows, int layer) {
+    if (file_ == nullptr || steps < 1 || rows < 1) return;
+    draft_armed_ = steps;
     draft_rows_ = rows;
+    draft_layer_ = layer;
 }
 
 bool RoutingDump::write_row(int layer, const int32_t* ids, const float* weights, std::string& err) {
@@ -112,8 +117,9 @@ bool RoutingDump::flush(int rows, std::string& err) {
     return true;
 }
 
-bool RoutingDump::flush_drafts(int steps, std::string& err) {
-    if (file_ == nullptr || draft_ids_d_ == nullptr || steps < 1 || draft_rows_ < 1) return true;
+bool RoutingDump::flush_drafts(std::string& err) {
+    if (file_ == nullptr || draft_ids_d_ == nullptr || draft_armed_ < 1 || draft_rows_ < 1) return true;
+    const int steps = draft_armed_;
     const int rows = draft_rows_;
     if (steps > draft_steps_ || rows > rows_cap_) {
         err = "the routing dump draft is wider than its buffers";
@@ -134,6 +140,7 @@ bool RoutingDump::flush_drafts(int steps, std::string& err) {
         }
     }
     draft_rows_ = 0;
+    draft_armed_ = 0;
     return true;
 }
 
@@ -158,6 +165,8 @@ void RoutingDump::close() {
     records_ = 0;
     path_.clear();
     draft_layer_ = -1;
+    draft_rows_ = 0;
+    draft_armed_ = 0;
 }
 
 }  // namespace basalt::models::mistral5
