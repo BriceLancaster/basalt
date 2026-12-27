@@ -448,6 +448,11 @@ public:
     /// Host bytes the CPU pool computes: Q2_0 RAM for a RAM home, else the pack MXFP4 mapping. No extra copy.
     const uint8_t* cpu_blob(int layer, int e) const;
     bool ram_lowbit() const;
+    /// Prefetch a host pointer that sits in the pack mapping, before a prompt stages it.
+    void prefetch_mapped(const uint8_t* p, uint64_t bytes) const;
+    /// While a prompt is read in decode windows, RAM Q2 experts stay on the CPU. GPU copies would re-read the pack.
+    void set_defer_gpu_copies(bool on) { defer_gpu_copies_ = on; }
+    bool defer_gpu_copies() const { return defer_gpu_copies_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -582,11 +587,6 @@ private:
     const uint8_t* mxfp4_src(int layer, int e) const;
     /// Pack MXFP4 bytes for a GPU copy. Prefetches the mapping first: RAM homes drop those pages after conversion.
     const uint8_t* mxfp4_copy_src(int layer, int e) const;
-    /// Prefetch a host pointer that sits in the pack mapping, before a prompt stages it.
-    void prefetch_mapped(const uint8_t* p, uint64_t bytes) const;
-    /// While a prompt is read in decode windows, RAM Q2 experts stay on the CPU. GPU copies would re-read the pack.
-    void set_defer_gpu_copies(bool on) { defer_gpu_copies_ = on; }
-    bool defer_gpu_copies() const { return defer_gpu_copies_; }
     bool map_pack(std::string& err);
     bool prepare_q2_ram(std::string& err);
     bool fill_q2_ram(int layer, int e, std::string& err);
