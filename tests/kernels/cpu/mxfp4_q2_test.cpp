@@ -241,6 +241,16 @@ int main() {
                 mx_ms > 0 ? q2_ms / mx_ms : 0, cs);
     check(q2_ms < mx_ms * 2.0, "Q2_0 expert matvec is within 2x of MXFP4");
 
+    // A 203-token prompt stays on decode windows when experts are off the card (chunk_from 320).
+    // RAM Q2 window prefill computes those experts from the RAM copy, not by re-reading the pack.
+    check(kernels::cpu::q2_window_prefill_stays_on_cpu(true, 203, 320), "203-token RAM Q2 prefill stays on CPU windows");
+    check(!kernels::cpu::q2_window_prefill_stays_on_cpu(true, 512, 320), "a long prompt still stages pack MXFP4");
+    check(!kernels::cpu::q2_window_prefill_stays_on_cpu(false, 203, 320), "the default path is unchanged");
+    check(kernels::cpu::q2_cpu_ram_home(true, true), "window prefill reads the RAM Q2 copy");
+    const uint8_t* cpu_home = ram_ptr;
+    const uint8_t* stage_home = mx_blob.data();
+    check(cpu_home != stage_home, "CPU window prefill and pack staging use different sources");
+
     if (g_fail) {
         std::fprintf(stderr, "%d checks failed\n", g_fail);
         return 1;

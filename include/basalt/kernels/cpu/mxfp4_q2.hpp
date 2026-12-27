@@ -26,6 +26,12 @@ int ram_places_for_budget(uint64_t budget, uint64_t blob, int n_expert, bool spa
 /// True when a CPU expert is a Q2_0 RAM home. SSD-only experts stay MXFP4 and take no Q2_0 bytes.
 inline bool q2_cpu_ram_home(bool ram_lowbit, bool pinned) { return ram_lowbit && pinned; }
 
+/// Short prompts read in decode windows. With RAM Q2, those windows compute RAM experts on the CPU
+/// and must not copy the pack MXFP4 back from disk. Chunk prefill still stages the pack.
+inline bool q2_window_prefill_stays_on_cpu(bool ram_lowbit, int prompt_tokens, int chunk_from) {
+    return ram_lowbit && prompt_tokens > 0 && prompt_tokens <= chunk_from;
+}
+
 /// Dequantize each MXFP4 row and quantize it as asymmetric 2-bit. `src` is a gateless MXFP4 blob, `dst` a
 /// RAM blob of `q2_0_gateless_bytes`. False with a reason when the geometry or the buffers do not match.
 bool mxfp4_to_q2_0_gateless(const uint8_t* src, uint8_t* dst, int64_t n_embd, int64_t n_ff, std::string& err);

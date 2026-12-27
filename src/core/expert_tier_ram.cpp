@@ -545,7 +545,9 @@ bool ExpertTier::land_ram(std::string& err) {
         }
     }
     // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
-    if (!should_keep_page_cache(s_.range.size()))
+    // RAM Q2 conversion already dropped each RAM home's pack pages. Dropping the whole experts file as well
+    // forces the next prompt to re-read those experts, and the SSD homes the CPU still reads, from disk.
+    if (!s_.ram_lowbit && !should_keep_page_cache(s_.range.size()))
         platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
@@ -848,7 +850,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
-                           s_.ram_lowbit ? mxfp4_src(layer, e) : src, in_bytes, out_bytes});
+                           s_.ram_lowbit ? mxfp4_copy_src(layer, e) : src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
@@ -887,7 +889,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, hot_m, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
-                           s_.ram_lowbit ? mxfp4_src(layer, hot_m) : ram_ptr(layer, hot_m),
+                           s_.ram_lowbit ? mxfp4_copy_src(layer, hot_m) : ram_ptr(layer, hot_m),
                            blob_bytes_at(layer, hot_m), blob_bytes_at(layer, out_e)});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = hot_m;

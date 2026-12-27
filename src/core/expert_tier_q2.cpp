@@ -44,6 +44,17 @@ const uint8_t* ExpertTier::mxfp4_src(int layer, int e) const {
     return blob_of(layer, e);
 }
 
+const uint8_t* ExpertTier::mxfp4_copy_src(int layer, int e) const {
+    if (file_.data() != nullptr) file_.prefetch(blob_off_at(layer, e), blob_bytes_at(layer, e));
+    return mxfp4_src(layer, e);
+}
+
+void ExpertTier::prefetch_mapped(const uint8_t* p, uint64_t bytes) const {
+    if (file_.data() == nullptr || p == nullptr || bytes == 0) return;
+    if (p < file_.data() || p >= file_.data() + file_.size()) return;
+    file_.prefetch((uint64_t) (p - file_.data()), bytes);
+}
+
 bool ExpertTier::map_pack(std::string& err) {
     if (file_.data() != nullptr) return true;
     std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
@@ -86,7 +97,7 @@ bool ExpertTier::prepare_q2_ram(std::string& err) {
 bool ExpertTier::fill_q2_ram(int layer, int e, std::string& err) {
     if (!s_.ram_lowbit) return true;
     uint8_t* dst = ram_ptr(layer, e);
-    const uint8_t* src = mxfp4_src(layer, e);
+    const uint8_t* src = mxfp4_copy_src(layer, e);
     if (!dst || !src) {
         err = s_.name + ": Q2_0 RAM fill has no source or place";
         return false;

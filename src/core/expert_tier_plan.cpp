@@ -46,7 +46,7 @@ bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = at;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    if (const cudaError_t ce = cudaMemcpyAsync(dst, s_.ram_lowbit ? mxfp4_src(layer, e) : blob_of(layer, e), bytes,
+    if (const cudaError_t ce = cudaMemcpyAsync(dst, s_.ram_lowbit ? mxfp4_copy_src(layer, e) : blob_of(layer, e), bytes,
                                                cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));
@@ -145,7 +145,7 @@ bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base, uint64_t st
     busy_[(size_t) dst_slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = at;
     if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst_slot)),
-                                               s_.ram_lowbit ? mxfp4_src(layer, e) : blob_of(layer, e),
+                                               s_.ram_lowbit ? mxfp4_copy_src(layer, e) : blob_of(layer, e),
                                                (size_t) need, cudaMemcpyHostToDevice, copy_stream_);
         ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", cudaGetErrorString(ce));

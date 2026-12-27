@@ -170,6 +170,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    struct DeferGpuCopies {
+        core::ExpertTier* tier;
+        ~DeferGpuCopies() {
+            if (tier) tier->set_defer_gpu_copies(false);
+        }
+    } defer{m_.tier()};
+    if (defer.tier && defer.tier->ram_lowbit()) defer.tier->set_defer_gpu_copies(true);
     if (m_.tp2()) {
         if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
         return {};

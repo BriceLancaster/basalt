@@ -572,6 +572,7 @@ void PromptPath::issue(int l, int rows) {
     };
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
+        m_.tier()->prefetch_mapped(x.host, x.bytes);
         if (x.ready) {
             x.ready = false;
         } else if (x.batch) {

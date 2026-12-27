@@ -580,6 +580,13 @@ private:
     uint64_t ram_stride(int layer) const;
     uint64_t ram_bytes_at(int layer, int e) const;
     const uint8_t* mxfp4_src(int layer, int e) const;
+    /// Pack MXFP4 bytes for a GPU copy. Prefetches the mapping first: RAM homes drop those pages after conversion.
+    const uint8_t* mxfp4_copy_src(int layer, int e) const;
+    /// Prefetch a host pointer that sits in the pack mapping, before a prompt stages it.
+    void prefetch_mapped(const uint8_t* p, uint64_t bytes) const;
+    /// While a prompt is read in decode windows, RAM Q2 experts stay on the CPU. GPU copies would re-read the pack.
+    void set_defer_gpu_copies(bool on) { defer_gpu_copies_ = on; }
+    bool defer_gpu_copies() const { return defer_gpu_copies_; }
     bool map_pack(std::string& err);
     bool prepare_q2_ram(std::string& err);
     bool fill_q2_ram(int layer, int e, std::string& err);
@@ -790,6 +797,7 @@ private:
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
     std::vector<kernels::cpu::NativeFmt> cpu_fmt_;  ///< [layer] Q2_0 CPU format when ram_lowbit
     std::vector<uint64_t> q2_bytes_;                ///< [layer] Q2_0 RAM blob bytes when ram_lowbit
+    bool defer_gpu_copies_ = false;                 ///< prompt windows keep RAM Q2 experts on the CPU
     std::vector<std::vector<uint8_t>> q2_read_mx_;  ///< MXFP4 staging for a Q2_0 RAM refill
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_
