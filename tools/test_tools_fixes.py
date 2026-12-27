@@ -464,6 +464,7 @@ class TestCheckIsaIsolation(unittest.TestCase):
             Path("build/kernels_cpu.dir/Release/expert.obj"),
             Path("build/kernels_cpu.dir/Debug/expert.obj"),
             Path("build/kernels_cpu.dir/Release/iq_avx512.obj"),
+            Path("build/kernels_cpu.dir/Release/q2_q8_avx512.obj"),
             Path("build/ggml_dots_avx512.dir/Release/ggml_cpu_dots.obj"),
             Path("build/tools/vision/vision_core.dir/Release/gemm_cpu_avx512.obj"),
         ):

@@ -17,4 +17,8 @@ void q2_q8_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
 void q2_q8_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                     int r0, int r1);
 
+/// The same rows on a host with neither AVX-512 nor AVX2. Reads the 20-byte RAM blocks, not ggml Q2_0.
+void q2_q8_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0,
+                int r1);
+
 }  // namespace basalt::kernels::cpu

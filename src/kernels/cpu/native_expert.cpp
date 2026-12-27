@@ -571,6 +571,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
             q2_q8_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
             return;
         }
+        q2_q8_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
     }
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {

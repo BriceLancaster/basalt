@@ -107,4 +107,41 @@ bool mxfp4_to_q2_0_gateless(const uint8_t* src, uint8_t* dst, int64_t n_embd, in
     return true;
 }
 
+void q2_q8_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0,
+                int r1) {
+    if (nt <= 0 || r0 >= r1 || !q2_q8_fits(n) || w == nullptr || act == nullptr || out == nullptr) return;
+    const int nb = n / 64;
+    if (row_bytes != (size_t) nb * 20) return;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            const uint8_t* aq = (const uint8_t*) act[t];
+            float acc = 0.f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + (size_t) b * 20;
+                ggml_fp16_t hm, hs;
+                std::memcpy(&hm, blk, 2);
+                std::memcpy(&hs, blk + 2, 2);
+                const float mn = ggml_fp16_to_fp32(hm);
+                const float sc = ggml_fp16_to_fp32(hs);
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t* qb = aq + (size_t) (2 * b + half) * 34;
+                    ggml_fp16_t hd;
+                    std::memcpy(&hd, qb, 2);
+                    const float d = ggml_fp16_to_fp32(hd);
+                    const int8_t* qs = (const int8_t*) (qb + 2);
+                    int dot = 0, sum = 0;
+                    for (int j = 0; j < 32; ++j) {
+                        const int q = (blk[4 + (half * 32 + j) / 4] >> (2 * ((half * 32 + j) % 4))) & 3;
+                        dot += q * (int) qs[j];
+                        sum += (int) qs[j];
+                    }
+                    acc += d * (sc * (float) dot + mn * (float) sum);
+                }
+            }
+            out[t][r] = acc;
+        }
+    }
+}
+
 }  // namespace basalt::kernels::cpu

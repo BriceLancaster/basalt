@@ -226,6 +226,9 @@ int main() {
             kernels::cpu::q2_q8_256_rows(q2_blob.data(), q2_f.up_row, (int) H, &ap, 1, &outp, 0, 1);
             check(std::fabs(simd_y - (float) ref) < 2e-3f * (1.f + std::fabs((float) ref)), "AVX2 RAM Q2 row matches dequant");
         }
+        simd_y = 0.f;
+        kernels::cpu::q2_q8_rows(q2_blob.data(), q2_f.up_row, (int) H, &ap, 1, &outp, 0, 1);
+        check(std::fabs(simd_y - (float) ref) < 2e-3f * (1.f + std::fabs((float) ref)), "scalar RAM Q2 row matches dequant");
     }
     auto bench_ms = [&](const kernels::cpu::NativeFmt& f, const uint8_t* blob) {
         std::vector<float> y((size_t) H);
