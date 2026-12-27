@@ -1,6 +1,7 @@
 // src/core/expert_tier_q2.cpp - the opt-in Q2_0 RAM expert tier: map the pack, convert RAM blobs, keep GPU copies on MXFP4.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/q2_refill.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/mxfp4_q2.hpp"
 #include "basalt/log.hpp"
@@ -158,11 +159,9 @@ bool ExpertTier::convert_q2_read(int layer, int expert, int read, std::string& e
 
 bool ExpertTier::convert_q2_reads(std::string& err) {
     if (!s_.ram_lowbit) return true;
-    for (size_t i = 0; i < blobs_.size(); ++i) {
-        if (read_states_[i].load(std::memory_order_acquire) != FileReads::State::Ready) continue;
-        if (!convert_q2_read(read_layer_, read_experts_[i], (int) i, err)) return false;
-    }
-    return true;
+    return convert_landed_reads(
+        blobs_, read_states_, read_experts_, [&](int e) { return pinned(read_layer_, e); },
+        [&](int e, int read) { return convert_q2_read(read_layer_, e, read, err); });
 }
 
 const uint8_t* ExpertTier::cpu_blob(int layer, int e) const {
