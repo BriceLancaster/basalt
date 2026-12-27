@@ -163,6 +163,8 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
+    /// Store RAM-tier experts as Q2_0, requantized from the pack's MXFP4. Off: RAM keeps the pack bytes.
+    bool ram_lowbit = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -439,6 +441,11 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// CPU expert format: Q2_0 when the RAM tier stores Q2_0, else `fmt`.
+    const kernels::cpu::NativeFmt& cpu_fmt(int layer) const;
+    /// Host bytes the CPU pool computes: Q2_0 RAM when that tier is on, else `host_blob`.
+    const uint8_t* cpu_blob(int layer, int e);
+    bool ram_lowbit() const;
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -568,6 +575,16 @@ private:
     uint64_t blob_off_at(int layer, int e) const;
     /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
     uint8_t* ram_ptr(int layer, int e) const;
+    uint64_t ram_stride(int layer) const;
+    uint64_t ram_bytes_at(int layer, int e) const;
+    const uint8_t* mxfp4_src(int layer, int e) const;
+    bool map_pack(std::string& err);
+    bool prepare_q2_ram(std::string& err);
+    bool fill_q2_ram(int layer, int e, std::string& err);
+    bool convert_ram_q2(std::string& err);
+    uint8_t* q2_read_dst(int layer, int e, int slot, int read);
+    bool convert_q2_reads(std::string& err);
+    bool convert_q2_read(int layer, int expert, int read, std::string& err);
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -769,6 +786,10 @@ private:
     std::vector<prefill::ShareRates> rates_;    ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_;   ///< [layer]
     std::vector<kernels::cpu::NativeFmt> fmt_at_;   ///< v8: [layer * n_expert + expert], empty for a uniform model
+    std::vector<kernels::cpu::NativeFmt> cpu_fmt_;  ///< [layer] Q2_0 CPU format when ram_lowbit
+    std::vector<uint64_t> q2_bytes_;                ///< [layer] Q2_0 RAM blob bytes when ram_lowbit
+    std::vector<std::vector<uint8_t>> q2_scratch_;  ///< [layer * n_expert + e] file-only Q2_0 scratch
+    std::vector<std::vector<uint8_t>> q2_read_mx_;  ///< MXFP4 staging for a Q2_0 RAM refill
     std::shared_ptr<kernels::cpu::ExpertPool> pool_;   // the tier's own, or ExpertTierSpec::shared_pool with a layer split
     uint8_t* act_ = nullptr;                ///< the quantized activation the CPU jobs share, kMaxRows rows of act_stride_
     size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)

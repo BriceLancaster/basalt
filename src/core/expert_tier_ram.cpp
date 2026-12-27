@@ -197,7 +197,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
                     if (ram_idx_[idx] >= 0) {
                         ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
+                        off += ram_bytes_at(l, e);
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
@@ -215,7 +215,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l]
                                   ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
+                                  : ram_stride(l) * (uint64_t) (cover_ + 1);
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
@@ -223,7 +223,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : ram_stride(l) * (uint64_t) (cover_ + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -242,7 +242,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.file = experts_file;
             it.off = blob_off_at(l, e);
             it.bytes = blob_bytes_at(l, e);
-            if (ram_idx_[idx] >= 0) {
+            if (ram_idx_[idx] >= 0 && !s_.ram_lowbit) {
                 it.host = ram_ptr(l, e);
                 plan.add(it);
                 it.host = nullptr;
@@ -329,8 +329,8 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
-    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
-    init_sparse_down();
+    if (!s_.ram_lowbit && s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
+    if (!s_.ram_lowbit) init_sparse_down();
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -520,6 +520,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
+    if (s_.ram_lowbit && !convert_ram_q2(err)) return false;
     if (cover_ > 0) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
@@ -551,7 +552,7 @@ bool ExpertTier::land_ram(std::string& err) {
     for (int l = 0; l < n_layers_; ++l)
         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                             ? ram_compact_span_[(size_t) l]
-                            : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
+                            : ram_stride(l) * (uint64_t) cover_;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
     return true;
@@ -839,15 +840,15 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
         return false;
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t slot_stride = ram_stride(layer);
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
-                           in_bytes, out_bytes});
+    peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
+                           s_.ram_lowbit ? mxfp4_src(layer, e) : src, in_bytes, out_bytes});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
@@ -864,7 +865,7 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     const int dir = core::policy::peer_rebalance_dir(main_gbps, peer_gbps, ema_main_[(size_t) layer], ema_peer_[(size_t) layer]);
     if (dir <= 0) return;
     const size_t base = (size_t) layer * n_expert_;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t slot_stride = ram_stride(layer);
     // Main card overloaded: move one hot active main copy onto the peer, evicting the peer's coldest idle home.
     int hot_m = -1;
     uint16_t hot_looks = 0;
@@ -886,7 +887,8 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, hot_m, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
-                           ram_ptr(layer, hot_m), slot_stride, slot_stride});
+                           s_.ram_lowbit ? mxfp4_src(layer, hot_m) : ram_ptr(layer, hot_m),
+                           blob_bytes_at(layer, hot_m), blob_bytes_at(layer, out_e)});
     peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = hot_m;
     ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
