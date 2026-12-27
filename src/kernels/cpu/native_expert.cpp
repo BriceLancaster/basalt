@@ -275,10 +275,11 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
         err = "native experts: intermediate width larger than the pool's buffers";
         return false;
     }
-    if ((gu_type == GGML_TYPE_Q2_0 && n_embd > kActMaxWidth) || (d_type == GGML_TYPE_Q2_0 && n_ff > kActMaxWidth)) {
+    if (gu_type == GGML_TYPE_Q2_0 && n_embd > kActMaxWidth) {
         err = "native experts: Q2_0 row width larger than the pool's buffers";
         return false;
     }
+    // A Q2_0 down wider than kActMaxWidth still runs: the pool takes the ggml Q8_0 dots when n_ff exceeds ActQ.
     // an MXFP8 down reads whole 128-value blocks: its rows end in zero columns past n_ff
     const int64_t n_ffk = d_type == GGML_TYPE_MXFP8 ? (n_ff + 127) / 128 * 128 : n_ff;
     if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ffk % ggml_blck_size((ggml_type) d_type) ||

@@ -12,6 +12,7 @@
 #include "sectors/planes.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace basalt::kernels::cpu {
 
@@ -32,6 +33,21 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
     bool have_act = q2_native_kernels(jf.gu_type) && jf.n_embd <= kActMaxWidth && j.nt > 0;
     for (int t = 0; have_act && t < j.nt; ++t) have_act = j.act[t] != nullptr;
+    if (have_act && jf.relu2_cap > 0.f) {
+        // gateless Q2_0: up rows, then the capped squared ReLU
+        float* fp[MAXT];
+        for (int t = 0; t < j.nt; ++t) fp[t] = sb.ff[t];
+        const int nbk = (int) (jf.n_embd / 64);
+        q2_rows_any(j.blob, jf.up_row, nbk, j.act, j.nt, fp, r0, r1);
+        const float c = jf.relu2_cap;
+        for (int t = 0; t < j.nt; ++t)
+            for (int r = r0; r < r1; ++r) {
+                const float x = sb.ff[t][r];
+                const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+                sb.ff[t][r] = v * v;
+            }
+        return;
+    }
     if (have_act) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then the layer's SwiGLU
         thread_local float gbuf[MAXT][kNativeMaxFF], ubuf[MAXT][kNativeMaxFF];
