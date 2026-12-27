@@ -10,16 +10,17 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
 
 inline constexpr char kNativeKvMagic[8] = {'B', 'S', 'L', 'T', 'K', 'V', '0', '1'};
-inline constexpr uint32_t kNativeKvVersion = 1;
+inline constexpr uint32_t kNativeKvVersion = 2;
 inline constexpr const char* kNativeKvSizeMismatch = "size mismatch";
 
 struct NativeKvIdentity {
-    std::string pack_id;
+    std::string pack_id;     ///< names the pack by its contents, wherever its files are
     std::string kv_format;
     int64_t n_ctx = 0;
     int64_t layer_lo = 0;
@@ -264,13 +265,13 @@ inline int64_t native_training_ctx(int64_t desc_ctx, const Json& meta, const std
     return 0;
 }
 
-inline void native_kv_to_saved(const NativeKvImage& image, SavedConversation& saved) {
+inline void native_kv_to_saved(NativeKvImage&& image, SavedConversation& saved) {
     saved = {};
     saved.layer_lo = image.identity.layer_lo;
     saved.layer_hi = image.identity.layer_hi;
-    saved.live.ids = image.ids;
+    saved.live.ids = std::move(image.ids);
     saved.live.state_a.assign(image.running.begin(), image.running.end());
-    saved.kv = image.kv;
+    saved.kv = std::move(image.kv);
 }
 
 }  // namespace basalt::core

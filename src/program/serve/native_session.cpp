@@ -4,6 +4,7 @@
 #include "basalt/core/native_kv.hpp"
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -12,10 +13,16 @@ namespace basalt::program::serve {
 
 namespace {
 
-std::string native_pack_id(const basalt::program::CommonOptions& o, const basalt::core::ModelFile& file) {
-    uint64_t bytes = file.pack_bytes();
-    if (bytes == 0) basalt::platform::file_size(o.model, bytes);
-    return o.model + "|" + std::to_string(bytes);
+/// The pack by its contents: the SHA-256 over each section's name, size and recorded SHA-256. Paths, parts and offsets
+/// stay out, so a pack keeps its id when it is moved, renamed or split.
+std::string native_pack_id(const basalt::core::ModelFile& file) {
+    std::vector<std::string> rows;
+    for (const auto& s : file.sections())
+        rows.push_back(s.name + '\0' + std::to_string(s.bytes) + '\0' + std::string(s.sha256.begin(), s.sha256.end()));
+    std::sort(rows.begin(), rows.end());
+    std::string all;
+    for (const std::string& r : rows) all += r;
+    return basalt::program::sha256_hex(all);
 }
 
 bool native_write_file(const std::string& path, const std::vector<uint8_t>& bytes, std::string& e) {
@@ -55,7 +62,7 @@ std::string native_kv_format(const basalt::program::CommonOptions& o) {
 
 basalt::core::NativeKvIdentity SessionRuntime::native_identity(int64_t n_ctx) const {
     basalt::core::NativeKvIdentity id;
-    id.pack_id = native_pack_id(o, model_file);
+    id.pack_id = native_pack_id(model_file);
     id.kv_format = native_kv_format(o);
     id.n_ctx = n_ctx;
     id.layer_lo = 0;
@@ -319,6 +326,12 @@ void SessionRuntime::native_command(const std::string& cmd) {
         std::string path;
         in >> path;
         if (path.empty()) { reply_err("bad_request", "NSESSION LOAD <id> <path>"); return; }
+        uint64_t file_bytes = 0;
+        basalt::platform::file_size(path, file_bytes);
+        if (!capture_admit(2 * file_bytes, guard_park_floor())) {   // the file's bytes and the state unpacked from them
+            reply_err("engine_error", "RAM is short for the session image");
+            return;
+        }
         std::vector<uint8_t> bytes;
         if (!native_read_file(path, bytes, e)) { reply_err("size_mismatch", e); return; }
         basalt::core::NativeKvImage peek;
@@ -328,6 +341,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
             reply_err("size_mismatch", ignore.empty() ? std::string(basalt::core::kNativeKvSizeMismatch) : ignore);
             return;
         }
+        std::vector<uint8_t>().swap(bytes);
         if (!peek.ids.empty()) {
             basalt::model::ModelSession& cells = *sessions_[(size_t) s.slot];
             size_t running_want = cells.running_bytes();
@@ -339,7 +353,7 @@ void SessionRuntime::native_command(const std::string& cmd) {
             }
         }
         basalt::core::SavedConversation saved;
-        basalt::core::native_kv_to_saved(peek, saved);
+        basalt::core::native_kv_to_saved(std::move(peek), saved);
         native_claim_slot(s.slot);
         if (!native_restore(s, saved, e)) {
             if (e.find(basalt::core::kNativeKvSizeMismatch) == std::string::npos)

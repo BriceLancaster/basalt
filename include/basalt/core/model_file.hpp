@@ -19,6 +19,7 @@
 // matrices, bit for bit as the kernels' quantizer (hc8_adopt) does.
 #include "basalt/core/model_format.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -88,6 +89,7 @@ public:
         uint64_t offset = 0;
         uint64_t bytes = 0;
         std::string path;   ///< the part file that holds it; `offset` is inside that file
+        std::array<uint8_t, 32> sha256{};   ///< of its bytes, as the table records it (not checked against them)
     };
 
     /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and

@@ -73,6 +73,8 @@ int main() {
     auto bad_ver = packed;
     bad_ver[8] = 9;
     reject(bad_ver, image.identity, image.running.size(), "wrong version is a size mismatch");
+    bad_ver[8] = 1;
+    reject(bad_ver, image.identity, image.running.size(), "a version 1 image, which does not name its pack's contents, is refused");
     auto other = image.identity;
     other.pack_id = "other|1";
     reject(packed, other, image.running.size(), "pack identity mismatch is a size mismatch");

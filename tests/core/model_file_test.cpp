@@ -53,6 +53,7 @@ std::string write_model(const fs::path& path, const std::vector<Sec>& secs, bool
         std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
         e.offset = off;
         e.bytes = secs[i].data.size();
+        std::memset(e.sha256, (int) i + 1, sizeof e.sha256);
         std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);
     }
     h.file_bytes = file.size();
@@ -157,6 +158,7 @@ int main() {
     check(m.open(path, err), "open: " + err);
     check(m.find("gguf") != nullptr && m.find("nothing") == nullptr, "find");
     check(m.range("gguf").offset % kSectionAlign == 0 && m.range("gguf").bytes == gg.size(), "a section is aligned and sized");
+    check(m.sections()[1].sha256[0] == 2 && m.sections()[1].sha256[31] == 2, "a section keeps the hash its entry records");
     check(m.range("nothing").empty(), "an absent section is an empty range");
     std::vector<uint8_t> raw;
     check(m.read("gguf", raw, err) && raw.size() == gg.size() && raw[5] == 5, "read a section");

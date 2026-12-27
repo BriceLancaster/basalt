@@ -47,6 +47,9 @@ check that both pages still render.
   that session from its own tokens, without the conversation cache. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image, 32 GiB at most either way. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
   geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`).
+- An image belongs to the model it was exported from, named by the SHA-256 of each section that the `.basalt` file's
+  table records: it imports after the file was moved, renamed or split, and not into another model. The KV format, the
+  `n_ctx` and the image's format version must match too.
 - `GET /v1/native/sessions` lists the sessions the engine holds, each with its `n_ctx`, its `tokens` and its `owner`:
   the label its `POST` gave, 1 to 64 letters, digits, `.`, `_`, `:` or `-`, or null.
 - A native error has an `error.code`: `invalid_request` and `window_exceeded` (400, the message includes
