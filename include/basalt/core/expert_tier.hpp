@@ -26,6 +26,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/file_ring.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -150,6 +151,9 @@ struct ExpertTierSpec {
         std::function<uint64_t()> bytes;                        ///< what `open` took
         std::function<bool(int, std::string&)> set_ring;        ///< the pinned ring of file reads, `ring_pieces` experts
         std::function<void()> ram_only;                         ///< no expert is left in the file
+        /// The model's own reads of the file's experts, open after `set_ring` where it makes them: the RAM tier takes
+        /// the bytes they left in the ring in place of a second read.
+        FileRing* file_ring = nullptr;
     } host;
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
@@ -385,6 +389,8 @@ public:
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// Where the pack has the expert, for the model's own read of one that only the file holds.
+    FileReads::Blob file_blob(int layer, int e) const;
     /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.
     const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.

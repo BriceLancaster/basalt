@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -47,7 +48,7 @@ struct TierExperts::Impl {
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
     std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
-    std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card, null for one only the file holds
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
     // addresses, which change only where slots are lent or taken back, and the code that does that rebuilds (prompt_begin)
@@ -81,6 +82,18 @@ struct TierExperts::Impl {
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
+    // the visit's jobs whose experts come from the file, and those experts
+    struct FileExpert {
+        int e = 0;
+        uint8_t* place = nullptr;        // in the ring, held
+        bool computed = false;
+    };
+    core::FileRing* ring = nullptr;
+    std::vector<cpu::ExpertJobMulti> file_jobs;
+    std::vector<int> file_job_of;        // [pairs] a file job's index in file_experts
+    std::vector<FileExpert> file_experts;
+    std::unique_ptr<core::FileReads::ReadState[]> file_state;   // [pairs]
+    std::vector<core::FileReads::Blob> file_reads;
     std::vector<int> job_of;
     kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
@@ -151,17 +164,23 @@ struct TierExperts::Impl {
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
-        int nj = 0;
+        file_experts.clear();
+        int nj = 0, nf = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
+            const uint8_t* hb = blob[base + e];
+            auto& list = hb ? jobs : file_jobs;
             int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                j = nj++;
-                jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+            if (j < 0 || list[(size_t) j].nt == cpu::MAXT) {
+                if (!hb && j < 0) file_experts.push_back({e});
+                const int of = hb ? -1 : j < 0 ? (int) file_experts.size() - 1 : file_job_of[(size_t) j];
+                j = hb ? nj++ : nf++;
+                list[(size_t) j] = cpu::ExpertJobMulti{};
+                list[(size_t) j].blob = hb;
+                if (!hb) file_job_of[(size_t) j] = of;
             }
-            cpu::ExpertJobMulti& job = jobs[(size_t) j];
+            cpu::ExpertJobMulti& job = list[(size_t) j];
             job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
@@ -169,14 +188,64 @@ struct TierExperts::Impl {
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
             if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj > 0) {
-            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-            tier->pool()->finish_split_multi_native();
-        }
+        if (std::string err; !compute(layer, f, nj, nf, err)) fail(err);
         for (size_t c = 0; peer_on && c < ps.size(); ++c) {
             std::string err;
             if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
         }
+    }
+
+    // The pool runs the visit's `nj` jobs from RAM, and its `nf` from the file each as its expert lands: the reads go out
+    // first and run beside the jobs. A visit of more experts than the ring has free places for takes several rounds.
+    bool compute(int layer, const cpu::NativeFmt& f, int nj, int nf, std::string& err) {
+        size_t first = 0;
+        do {
+            size_t last = first;
+            file_reads.clear();
+            for (; last < file_experts.size(); ++last) {
+                core::FileReads::Blob b = tier->file_blob(layer, file_experts[last].e);
+                bool landed = false;
+                b.dst = file_experts[last].place = ring->claim(b.off, landed);
+                if (!b.dst) break;
+                b.state = &file_state[last];
+                b.state->store(landed ? core::FileReads::State::Ready : core::FileReads::State::Pending, std::memory_order_relaxed);
+                if (!landed) file_reads.push_back(b);
+            }
+            if (!file_reads.empty()) ring->reads().start(file_reads);
+            bool ok = true;
+            for (;;) {
+                const core::FileReads::ReadState* pending = nullptr;
+                for (size_t x = first; x < last; ++x) {
+                    FileExpert& fe = file_experts[x];
+                    if (fe.computed) continue;
+                    if (file_state[x].load(std::memory_order_acquire) != core::FileReads::State::Ready) {
+                        if (!pending) pending = &file_state[x];
+                        continue;
+                    }
+                    fe.computed = true;
+                    for (int j = 0; j < nf; ++j) {
+                        if (file_job_of[(size_t) j] != (int) x) continue;
+                        jobs[(size_t) nj] = file_jobs[(size_t) j];
+                        jobs[(size_t) nj++].blob = fe.place;
+                    }
+                }
+                if (nj > 0) {
+                    tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+                    tier->pool()->finish_split_multi_native();
+                    nj = 0;
+                } else if (!pending) {
+                    break;
+                } else if (!ring->reads().wait_one(*pending, err)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!file_reads.empty()) ok = ring->reads().wait(err) && ok;
+            for (size_t x = first; x < last; ++x) ring->release(file_experts[x].place, ok);
+            if (!ok) return false;
+            first = last;
+        } while (first < file_experts.size());
+        return true;
     }
 
     void serve() {
@@ -244,8 +313,9 @@ struct TierExperts::Impl {
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
+                const bool in_file = !s.dev && !s.peer && !s.pinned && ring->is_open();
                 if (s.dev) t = (unsigned long long) s.dev;
-                else if (!s.peer && !(hb = tier->host_blob(l, e))) {
+                else if (!s.peer && !in_file && !(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
                     residency.fail();
                     return false;
@@ -412,7 +482,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
+    p.ring = &m.file_ring();
     p.jobs.resize((size_t) p.pairs);
+    p.file_jobs.resize((size_t) p.pairs);
+    p.file_job_of.assign((size_t) p.pairs, 0);
+    p.file_experts.reserve((size_t) p.pairs);
+    p.file_state = std::make_unique<core::FileReads::ReadState[]>((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;

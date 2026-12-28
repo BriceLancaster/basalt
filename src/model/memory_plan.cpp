@@ -107,7 +107,8 @@ TierFit plan_tier(const TierAsk& a) {
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        tier_extra = core::file_cache_keep(usable, usable_phys, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
+        tier_extra = a.file_ring + core::file_cache_keep(usable, usable_phys, plan_extra + a.file_ring, true,
+                                                         (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     }
     f.room = main_homes;

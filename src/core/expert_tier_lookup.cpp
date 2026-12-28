@@ -289,6 +289,10 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
     return nullptr;
 }
 
+FileReads::Blob ExpertTier::file_blob(int layer, int e) const {
+    return {blob_off_at(layer, e), blob_bytes_at(layer, e)};
+}
+
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
@@ -488,8 +492,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+        const uint64_t off = blob_off_at(layer, e);
+        FileRing* ring = s_.host.file_ring;
+        blobs_.push_back({off, blob_bytes_at(layer, e), ram_[(size_t) layer] + (size_t) slot * el.blob_bytes,
+                          &read_states_[read], ring && ring->is_open() ? ring->find(off) : nullptr});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -499,7 +505,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 }
 
 bool ExpertTier::await_reads(std::string& err) {
-    if (reads_.wait(err)) return true;
+    const bool landed = reads_.wait(err);
+    for (FileReads::Blob& b : blobs_)
+        if (const uint8_t* held = std::exchange(b.held, nullptr)) s_.host.file_ring->release(held);
+    if (landed) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);

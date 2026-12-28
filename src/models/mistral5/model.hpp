@@ -142,6 +142,8 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
+    /// The reads of the experts only the file holds, for windows and prompts alike; not open when there are none.
+    core::FileRing& file_ring() const { return file_ring_; }
     TierExperts* experts() const { return experts_.get(); }
     RoutingDump& routing_dump() { return dump_; }
     const RoutingDump& routing_dump() const { return dump_; }
@@ -294,6 +296,8 @@ private:
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
+    mutable core::FileRing file_ring_;
+    uint8_t* file_places_ = nullptr;     // page-locked: the ring's memory
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
@@ -343,6 +347,9 @@ struct Sizing {
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
+
+/// The places of the ring of experts read from the file: every choice of two of the widest windows' layers, at most a layer.
+int file_places(const Geometry& g, int window_rows);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
