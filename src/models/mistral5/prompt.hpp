@@ -144,6 +144,9 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
+    void begin_files(int l);
+    void read_files();
+    void drop_files();
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
@@ -181,6 +184,7 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        core::FileReads::Blob file = {};   // where the pack has an expert no memory holds: read ahead through the model's ring
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -194,6 +198,12 @@ private:
     bool open_bounce(std::string& err);
     uint8_t* bounce_slot(int b, int j) const { return bounce_.host + ((size_t) b * bounce_.n + j) * m_.stage_slot(); }
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    // The experts from the file, in the order the pass copies them in: read into one half of the model's ring while the
+    // copies of the other half run, and on into the next layer.
+    int file_layer_ = -1, file_half_ = 0;
+    std::vector<const Staged*> files_;               // that layer's
+    size_t file_at_ = 0, file_n_ = 0;                // those being read: files_[file_at_ .. + file_n_]
+    cudaEvent_t file_copied_[2] = {};                // the last copies out of each half
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand

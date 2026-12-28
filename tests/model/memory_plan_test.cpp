@@ -536,6 +536,11 @@ int main() {
         t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);
+        const int ram = f.ram;
+        t.file_ring = 80 * kMiB;   // the model's ring of file reads takes two places a layer
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.ram == ram - 2 && f.ram + f.file == 26);
+        t.file_ring = 0;
         t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
         t.host_available = 1ull << 40;
         t.free = 2048 * kMiB;

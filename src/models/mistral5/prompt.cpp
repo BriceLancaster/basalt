@@ -55,7 +55,7 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, file_copied_[0], file_copied_[1]})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -117,7 +117,7 @@ bool PromptPath::init(std::string& err) {
         err = "cannot create the prompt's copy stream";
         return false;
     }
-    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_})
+    for (cudaEvent_t* e : {&copied_[0], &copied_[1], &done_[0], &done_[1], &staged_, &file_copied_[0], &file_copied_[1]})
         if (cudaEventCreateWithFlags(e, cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create the prompt's events";
             return false;
@@ -210,6 +210,7 @@ cudaError_t PromptPath::alloc_all() {
 
 void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
+    drop_files();
     if (copy_) cudaStreamSynchronize(copy_);
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
@@ -437,6 +438,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (x.host && !src.pinned && m_.file_ring().is_open()) x.file = tier->file_blob(l, e);
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -539,7 +541,43 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
+// Layer `l`'s experts from the file: the first of them on their way into the ring.
+void PromptPath::begin_files(int l) {
+    file_layer_ = l;
+    files_.clear();
+    for (const Staged& x : ram_[(size_t) l])
+        if (x.file.bytes && !x.ready) files_.push_back(&x);
+    file_at_ = 0;
+    read_files();
+}
+
+void PromptPath::read_files() {
+    core::FileRing& ring = m_.file_ring();
+    const size_t half = (size_t) ring.places() / 2;
+    file_n_ = std::min(half, files_.size() - file_at_);
+    if (!file_n_) return;
+    file_half_ ^= 1;
+    cudaEventSynchronize(file_copied_[file_half_]);
+    std::vector<core::FileReads::Blob> reads;
+    for (size_t i = 0; i < file_n_; ++i) {
+        reads.push_back(files_[file_at_ + i]->file);
+        reads.back().dst = ring.place((int) (file_half_ * half + i));
+    }
+    ring.reads().start(reads);
+}
+
+// Ends the reads and copies a pass left behind.
+void PromptPath::drop_files() {
+    if (file_layer_ < 0) return;
+    std::string ignored;
+    m_.file_ring().reads().wait(ignored);
+    file_layer_ = -1;
+    files_.clear();
+    file_at_ = file_n_ = 0;
+}
+
 void PromptPath::issue(int l, int rows) {
+    if (file_layer_ != l) begin_files(l);
     const int b = l % banks_;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
@@ -574,6 +612,8 @@ void PromptPath::issue(int l, int rows) {
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
+        } else if (x.file.bytes) {
+            continue;   // below, as the reads land
         } else if (x.batch) {
             queue(b, x);
         } else {
@@ -614,7 +654,21 @@ void PromptPath::issue(int l, int rows) {
             flush_copies(cudaMemcpyHostToDevice, copy_);
         }
     }
+    while (file_n_ > 0) {
+        if (std::string err; !m_.file_ring().reads().wait(err)) throw std::runtime_error("mistral5 prompt: " + err);
+        for (size_t i = 0; i < file_n_; ++i) {
+            const Staged& x = *files_[file_at_ + i];
+            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_src_.push_back(m_.file_ring().place((int) (file_half_ * (m_.file_ring().places() / 2) + i)));
+            batch_len_.push_back(x.bytes);
+        }
+        flush_copies(cudaMemcpyHostToDevice, copy_);
+        cudaEventRecord(file_copied_[file_half_], copy_);
+        file_at_ += file_n_;
+        read_files();
+    }
     cudaEventRecord(copied_[b], copy_);
+    if (l + 1 < (int) ram_.size()) begin_files(l + 1);   // they land while this layer runs
 }
 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
@@ -637,6 +691,9 @@ void PromptPath::start(cudaStream_t st) {
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);
+    drop_files();
+    m_.file_ring().clear();          // the reads below take its places
+    begin_files(0);
 }
 
 // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
