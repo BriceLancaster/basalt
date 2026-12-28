@@ -443,6 +443,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
+    t.file_ring = (uint64_t) file_places(g, sz.batch_rows ? sz.batch_rows : sz.verify_rows) * core::file_place_bytes(slot);
+    platform::DirectFile direct;   // opened as the ring's reads are
+    if (std::string why; direct.open(req.paths.front(), why, 0, /*mapped_elsewhere=*/true)) t.file_cached = !direct.bypasses_cache();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;

@@ -78,6 +78,8 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
     return slot;
 }
 
+int file_places(const Geometry& g, int window_rows) { return std::min(2 * window_rows * g.n_used, g.n_expert); }
+
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
@@ -155,6 +157,7 @@ Mistral5Model::~Mistral5Model() {
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (file_places_) cudaFreeHost(file_places_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_[0]) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
@@ -635,6 +638,18 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         err = "cannot pin the experts' host rows";
         return false;
     }
+    s.ring_pieces = file_places(g, window_rows());
+    s.host.file_ring = &file_ring_;
+    s.host.set_ring = [this, path = s.path](int places, std::string& e) {
+        const uint64_t stride = core::file_place_bytes(stage_slot_);
+        if (cudaHostAlloc((void**) &file_places_, places * stride, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            file_places_ = nullptr;
+            e = "cannot pin the ring of the experts read from the file";
+            return false;
+        }
+        return file_ring_.open(path, fd_, file_places_, places, stride, e);
+    };
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);

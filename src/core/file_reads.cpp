@@ -111,9 +111,19 @@ void FileReads::run() {
     }
 }
 
+void FileReads::copy_held(const std::vector<Blob>& blobs) {
+    for (const Blob& b : blobs) {
+        if (!b.held) continue;
+        std::memcpy(b.dst, b.held, b.bytes);
+        complete(b, true);
+    }
+}
+
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
+    copy_held(blobs);
     for (const Blob& b : blobs) {
+        if (b.held) continue;
         const bool landed = b.bytes == 0 || platform::pread_all(fd_, b.dst, b.bytes, b.off);
         complete(b, landed);
         ok = ok && landed;
@@ -133,6 +143,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     pieces_.clear();
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
+        if (b.held) continue;
         if (b.bytes == 0) { complete(b, true); continue; }
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
@@ -173,6 +184,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         }
     };
     for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    copy_held(blobs);   // beside the first reads
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
