@@ -207,6 +207,8 @@ class NativeRoutes:
             raise NativeError("invalid_request", "stop: a string, or omitted")
         temperature = req.get("temperature", 0)
         with self._native_turn() as engine:
+            if prompt and self.svc.text_start and any(s["session_id"] == sid and not s["tokens"] for s in engine.native_list()):
+                prompt = self.svc.raw_text(prompt)
             return engine.native_infer(sid, prompt, max_tokens, stop, temperature, tok=self.svc.tok)
 
     @contextlib.contextmanager

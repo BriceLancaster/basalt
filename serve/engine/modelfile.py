@@ -60,6 +60,15 @@ def sampling_defaults(meta: dict) -> dict:
     return {field: _short(kv[key]) for key, field in GGUF_SAMPLING.items() if kv.get(key) is not None}
 
 
+def text_start(meta: dict, files: dict[str, bytes]) -> str:
+    """The token the pack opens every text with (`tokenizer.ggml.add_bos_token`), or "" for none."""
+    kv = meta.get("gguf_kv") or {}
+    if not kv.get("tokenizer.ggml.add_bos_token"):
+        return ""
+    bos = kv.get("tokenizer.ggml.bos_token_id")
+    return next((text for text, i in json.loads(files["vocab.json"]).items() if i == bos), "")
+
+
 TOKENIZER_SECTIONS = ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja")
 
 
@@ -117,11 +126,12 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
+    files = tokenizer_files(mf)
     cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),
-           "tokenizer": tokenizer_files(mf)}
+           "tokenizer": files, "text_start": text_start(meta, files)}
     if vision and (dialect := dialect_for(cfg["arch"])).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")

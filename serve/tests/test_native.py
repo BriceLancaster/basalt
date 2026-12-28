@@ -155,6 +155,24 @@ class NativeApi(unittest.TestCase):
                 self.assertEqual((status, json.loads(raw)["error"]["code"]), (413, "state_too_large"), call[0])
         self.assertEqual(self.call("GET", path)[2], blob)     # the session is as it was
 
+    def test_the_packs_opening_token_leads_an_empty_sessions_first_prompt_only(self):
+        tok = ByteTokenizer()
+        svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        start = svc.text_start = "<|endoftext|>"
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        for first in ("Notes:", start + "Notes:"):
+            with self.subTest(first=first):
+                sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
+                for prompt in (first, " more"):
+                    self.assertEqual(self.call("POST", f"/v1/native/sessions/{sid}/infer",
+                                               {"prompt": prompt, "max_tokens": 8})[0], 200)
+                held = tok.decode(self.engine.native_sessions[sid]["ids"])
+                self.assertTrue(held.startswith(start + "Notes:"), held)
+                self.assertEqual(held.count(start), 1, held)
+
     def test_no_image_is_left_on_disk(self):
         sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
         path = f"/v1/native/sessions/{sid}/state"

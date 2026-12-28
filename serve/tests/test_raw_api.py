@@ -112,6 +112,17 @@ class Completions(RawApi):
         self.assertEqual(body["choices"][0]["text"], SCRIPT[:3])
         self.assertEqual(body["usage"]["completion_tokens"], 3)
 
+    def test_the_packs_opening_token_leads_the_prompt_once(self):
+        start = self.svc.text_start = "<|endoftext|>"
+        for prompt in ("Tell me a story.", start + "Tell me a story."):
+            for suffix in (None, " The end."):
+                with self.subTest(prompt=prompt, suffix=suffix):
+                    _, body = self.completion(prompt=prompt, suffix=suffix, echo=True)
+                    self.assertEqual(self.asked()[0], start + "Tell me a story." + (suffix or ""))
+                    self.assertEqual(body["choices"][0]["text"], prompt + SCRIPT + (suffix or ""))   # as the client sent it
+        self.kobold()
+        self.assertEqual(self.asked()[0], start + "Tell me a story.")
+
     def test_echo_puts_the_prompt_in_front(self):
         status, body = self.completion(echo=True)
         self.assertEqual(body["choices"][0]["text"], "Tell me a story." + SCRIPT)

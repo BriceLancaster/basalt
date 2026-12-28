@@ -44,7 +44,8 @@ check that both pages still render.
 - The three routes answer on both listeners of `--web-port`, as `/health` does: the API's documentation belongs
   to the API's port.
 - `/v1/native/sessions` creates an isolated session (`POST` with `model` and `n_ctx`). `POST .../infer` continues
-  that session from its own tokens, without the conversation cache. `GET` and `PUT .../state` export and import
+  that session from its own tokens, without the conversation cache; an empty session's first prompt gets the pack's
+  opening token, as [raw completions](configuration/sampling.md) do. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image, 32 GiB at most either way. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
   geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`).
 - An image belongs to the model it was exported from, named by the SHA-256 of each section that the `.basalt` file's

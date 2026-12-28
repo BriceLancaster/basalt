@@ -136,7 +136,7 @@ class RawRoutes:
         unset = max_new <= 0
         if unset:
             max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+        prompt_text = PromptText(self.svc.tok, self.svc.raw_text(prompt) + (suffix or ""), (), tail=suffix or "",
                                  clip=unset or self.svc.fit_max_tokens)
         prompt_text.max_new = max_new
         cancel = self._client_cancel()
@@ -233,7 +233,7 @@ class RawRoutes:
         unset = max_new <= 0
         if unset:
             max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-        prompt_text = PromptText(self.svc.tok, prompt, (), clip=unset or self.svc.fit_max_tokens)
+        prompt_text = PromptText(self.svc.tok, self.svc.raw_text(prompt), (), clip=unset or self.svc.fit_max_tokens)
         prompt_text.max_new = max_new
         cancel = self._client_cancel()
 
