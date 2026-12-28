@@ -24,11 +24,13 @@ public:
     enum class State : uint8_t { Pending, Ready, Failed };
     using ReadState = std::atomic<State>;
 
-    /// `bytes` of the file at `off` go to `dst`. An optional state is published after every piece of the blob lands.
+    /// `bytes` of the file at `off` go to `dst`, copied from `held` where the caller has them in memory already. An
+    /// optional state is published after every piece of the blob lands.
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
         ReadState* state = nullptr;
+        const uint8_t* held = nullptr;
     };
 
     FileReads() = default;
@@ -46,7 +48,7 @@ public:
     /// are asynchronous either way); a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
-    /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
+    /// Starts reading `blobs` (the previous batch was waited for). The destinations, states and held bytes stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
     void start(const std::vector<Blob>& blobs);
     bool busy() const { return started_; }
@@ -68,6 +70,7 @@ private:
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
+    void copy_held(const std::vector<Blob>& blobs);
     void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;

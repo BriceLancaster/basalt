@@ -1,5 +1,7 @@
-// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
+// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment, and FileRing hands
+// its places out and finds their bytes again (no GPU).
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/file_ring.hpp"
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -139,6 +141,62 @@ int main() {
     CHECK(areads.wait(err));
     CHECK(std::memcmp(again_al, adata.data(), 4096) == 0);
     basalt::platform::free_aligned(again_al);
+    // bytes the caller has in memory are copied beside the reads of the others
+    {
+        std::vector<uint8_t> held(5000, 7), copied(5000), read(5000);
+        FileReads::ReadState held_state{};
+        areads.start({{0, held.size(), copied.data(), &held_state, held.data()}, {4096, read.size(), read.data()}});
+        CHECK(areads.wait_one(held_state, err));
+        CHECK(areads.wait(err));
+        CHECK(copied == held);
+        CHECK(std::memcmp(read.data(), adata.data() + 4096, read.size()) == 0);
+    }
+    // the ring: a claim reads into its place, a later claim or find has the bytes until the place is claimed again
+    {
+        constexpr int kPlaces = 4;
+        constexpr uint64_t kBlob = 8192;
+        static_assert(basalt::core::file_place_bytes(kBlob - 1) == kBlob && basalt::core::file_place_bytes(kBlob) == kBlob);
+        uint8_t* mem = (uint8_t*) basalt::platform::alloc_aligned(kPlaces * kBlob, 4096);
+        basalt::core::FileRing ring;
+        CHECK(!ring.is_open());
+        CHECK(ring.open(apath, afd, mem, kPlaces, kBlob, err));
+        const auto fill = [&](uint64_t off) {
+            bool landed = true;
+            uint8_t* p = ring.claim(off, landed);
+            CHECK(p && !landed);
+            ring.reads().start({{off, kBlob, p}});
+            CHECK(ring.reads().wait(err));
+            return p;
+        };
+        uint8_t* first = fill(0);
+        CHECK(ring.find(0) == nullptr);   // claimed, not yet landed
+        ring.release(first);
+        const uint8_t* found = ring.find(0);
+        CHECK(found == first && std::memcmp(found, adata.data(), kBlob) == 0);
+        for (uint64_t i = 1; i < kPlaces; ++i) ring.release(fill(i * kBlob));
+        // the ring comes round: the held place is passed over, the next one gives its bytes up
+        uint8_t* next = fill(kPlaces * kBlob);
+        CHECK(next == ring.place(1));
+        CHECK(ring.find(2 * kBlob) == nullptr);   // half of the places are held
+        ring.release(next);
+        CHECK(ring.find(kBlob) == nullptr);
+        bool landed = false;
+        uint8_t* again_first = ring.claim(0, landed);
+        CHECK(landed && again_first == first);
+        ring.release(again_first);
+        ring.release(found);
+        // every place held: no claim; a claim whose read failed leaves nothing to find
+        uint8_t* held[kPlaces];
+        for (int i = 0; i < kPlaces; ++i) held[i] = ring.claim((uint64_t) (10 + i) * kBlob, landed);
+        CHECK(ring.claim(20 * kBlob, landed) == nullptr);
+        for (uint8_t* p : held) ring.release(p, /*landed=*/false);
+        CHECK(ring.find(10 * kBlob) == nullptr);
+        ring.release(fill(0));
+        ring.clear();
+        CHECK(ring.find(0) == nullptr);
+        CHECK(ring.reads().wait(err));
+        basalt::platform::free_aligned(mem);
+    }
     // an empty batch completes at once
     areads.start({});
     CHECK(areads.wait(err));
