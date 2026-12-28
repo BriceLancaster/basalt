@@ -365,10 +365,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
         }
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
-        // reads, so only the layers count)
+        // reads, so only the layers count), unless the model's own reads go around it
+        const bool cached = !s_.host.file_ring || !s_.host.file_ring->unbuffered();
         core::FileCache cache;
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given) {
+        if (!ram_given && cached) {
             const uint64_t ram_avail = ram_avail_for(usable, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
                 core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, main_homes), plan_extra, true,

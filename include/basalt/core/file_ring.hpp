@@ -27,6 +27,8 @@ public:
     bool is_open() const { return base_ != nullptr; }
     int places() const { return (int) places_.size(); }
     uint8_t* place(int i) const { return base_ + (size_t) i * stride_; }
+    /// Whether the reads go around the OS file cache (FileReads::unbuffered), which then needs no room for them.
+    bool unbuffered() const { return reads_.unbuffered(); }
     /// The reads into the places: one batch at a time, of the thread that claims.
     FileReads& reads() { return reads_; }
 

@@ -91,6 +91,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
+- **Experts in the file:** the engine reads the ones it needs itself, several at once and around the OS file cache, into a
+  page-locked ring of two decode windows' choices. The CPU computes each as it lands, the RAM tier takes its copy from
+  the ring, and a prompt reads a layer's ahead of its products. So this model's RAM tier leaves the file cache no floor
+  where the file system takes unbuffered reads.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
