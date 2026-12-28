@@ -254,3 +254,26 @@ read. Drafted conversation rows move by about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
 16K prompt at 5,627 tok/s.
+
+### Experts on the SSD
+
+One RTX 5080 16 GB at 320 W, 29 GiB of RAM and a PCIe 5 SSD, so about 60% of the experts stay in the file. `basalt-bench` with
+`--gpu 0 --seed 1` and default flags otherwise, both runs of each build in the order before, after, after, before. "Before"
+(e3c7dc0) reads those experts through the mapped pack, "after" (d4254e3) into the ring ([memory](#memory)):
+
+| | Before | After |
+| --- | ---: | ---: |
+| Conversation, tok/s | 24.2, 20.4 | 46.7, 46.1 |
+| Prose, tok/s | 27.6, 27.6 | 53.5, 52.9 |
+| Structured output, tok/s | 102.0, 96.9 | 184.3, 186.3 |
+| Conversation, `--spec 0`, tok/s | 24.5, 23.9 | 48.8, 47.2 |
+| Prose, `--spec 0`, tok/s | 34.8, 32.5 | 55.8, 53.9 |
+| Structured output, `--spec 0`, tok/s | 62.7, 61.9 | 85.8, 83.3 |
+| Prompt of 203 tokens, s | 9.67, 9.44 | 4.32, 4.35 |
+| Prompt of 14,856 tokens, s | 16.5, 14.54 | 2.98, 2.89 |
+| Lowest free RAM, GiB | 7.5 to 7.9 | 2.6 to 3.7 |
+
+- **Placement:** each build placed its own experts, as the RAM tier's size is part of the change. VRAM, RAM and file a layer:
+  16/176/320 and 16/166/330 before, 16/195/301 and 16/194/302 after.
+- **Quality** (smoke suite, `--spec 0`): top-1 97.26% ± 0.21 and KLD 0.00523 ± 0.00040, against 97.31% ± 0.24 and 0.00540 ± 0.00045.
+- **Not measured:** Windows, a second card, `--max-running` above 1.

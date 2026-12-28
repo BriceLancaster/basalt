@@ -148,6 +148,32 @@ STQ-Trellis packs use Hadamard-rotated trellis coding with mixed-bitrate allocat
 
 All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 
+## Changes in this fork
+
+What this repository adds to [Basalt](https://github.com/jesdga95/basalt) 0.11.0. The release archives do not have it: clone this
+repository and [build from source](docs/building.md).
+
+- **Faster Mistral 5 Nano when RAM is short.** Experts that fit neither in VRAM nor in RAM are read straight from the SSD, several at
+  once, instead of through the memory-mapped pack ([how](docs/models/mistral5.md#memory)). It leaves less RAM free, and other
+  models still read as before.
+- **Native sessions.** `/v1/native/sessions` creates, continues, saves and restores a session over HTTP. A saved session belongs to
+  its model's contents: the model file can be moved or renamed, and another model refuses it ([API](docs/api.md)).
+
+Mistral 5 Nano before and after, on one RTX 5080 16 GB (320 W) with 29 GiB of RAM, a PCIe 5 SSD and about 60% of the experts on the SSD.
+Each number is the mean of two runs:
+
+| | Before | After | Speedup |
+|---|---:|---:|---:|
+| Conversation, tok/s | 22.3 | 46.4 | 2.1x |
+| Prose, tok/s | 27.6 | 53.2 | 1.9x |
+| Structured JSON, tok/s | 99.5 | 185.3 | 1.9x |
+| Short prompt (203 tokens), time to read | 9.6 s | 4.3 s | 2.2x |
+| Long prompt (14,856 tokens), time to read | 15.5 s | 2.9 s | 5.3x |
+| Lowest free RAM | 7.5 to 7.9 GiB | 2.6 to 3.7 GiB | |
+
+A machine that holds every expert in VRAM and RAM does not gain from this. Each run, the quality check and the conditions:
+[Mistral 5 Nano](docs/models/mistral5.md#experts-on-the-ssd).
+
 ## Video
 
 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
