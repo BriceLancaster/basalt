@@ -540,6 +540,9 @@ int main() {
         t.file_ring = 80 * kMiB;   // the model's ring of file reads takes two places a layer
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == ram - 2 && f.ram + f.file == 26);
+        t.file_cached = false;     // and the file cache's floor goes to the experts
+        CHECK(plan_tier(t).ram > f.ram);
+        t.file_cached = true;
         t.file_ring = 0;
         t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
         t.host_available = 1ull << 40;
