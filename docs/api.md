@@ -47,7 +47,8 @@ check that both pages still render.
   that session from its own tokens, without the conversation cache; an empty session's first prompt gets the pack's
   opening token, as [raw completions](configuration/sampling.md) do. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image, 32 GiB at most either way. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
-  geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`).
+  geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`). Its
+  `infer` names what `.../infer` can do: `sampling`, `stream`, `tokens`.
 - `.../infer` takes `prompt` (a string, or a list of token ids), `max_tokens`, `stop` and the
   [sampling fields](configuration/sampling.md) of `/v1/completions`; without a `temperature` it is greedy. It answers
   `text`, `prompt_tokens`, `completion_tokens` and `stopped`, and with `return_tokens` the ids the session gained as `tokens`.

@@ -56,6 +56,7 @@ class NativeApi(unittest.TestCase):
         self.assertGreater(geo["training_ctx"], 0)
         self.assertGreater(geo["slots"], 0)
         self.assertGreater(geo["window"], 0)
+        self.assertEqual(geo["infer"], ["sampling", "stream", "tokens"])
 
         status, _, raw = self.call("POST", "/v1/native/sessions", {"model": "mock", "n_ctx": 256})
         self.assertEqual(status, 200)

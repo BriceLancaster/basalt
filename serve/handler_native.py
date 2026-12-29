@@ -32,6 +32,10 @@ class NativeError(Exception):
         self.code = code
 
 
+# What `.../infer` does beyond a whole greedy reply to a text. An older server ignores the fields instead of refusing them.
+INFER_CAN = ["sampling", "stream", "tokens"]
+
+
 class NativeReply:
     """A reply that was asked for and is not finished: what ends it, and whether `POST .../stop` did."""
 
@@ -116,7 +120,8 @@ class NativeRoutes:
             if path == "/v1/native/geometry":
                 q = parse_qs(urlsplit(self.path).query)
                 model = (q.get("model") or [None])[0]
-                return self._json(200, self._native_engine(model).native_geometry(model))
+                geometry = self._native_engine(model).native_geometry(model)
+                return self._json(200, {**geometry, "infer": INFER_CAN})
             if path == "/v1/native/sessions":
                 return self._json(200, {"sessions": self._native_engine().native_list()})
             parts = path.split("/")
