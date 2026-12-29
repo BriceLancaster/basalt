@@ -106,7 +106,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_whole_reply_has_one_call(self):
         self.serve(SERVED)
-        choice = self.post({"messages": ASK, "tools": TOOLS})["choices"][0]
+        choice = self.post({"messages": ASK, "tools": TOOLS, "max_tokens": 1000})["choices"][0]
         self.assertEqual(choice["finish_reason"], "tool_calls")
         (call,) = choice["message"]["tool_calls"]
         self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"])),
@@ -115,7 +115,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_streamed_reply_has_one_call(self):
         self.serve(SERVED)
-        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS})
+        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS, "max_tokens": 1000})
         self.assertEqual((reasoning, content, finish), ("Think.", "", "tool_calls"))
         self.assertEqual([(name, json.loads(arguments)) for name, arguments in calls], [("get_weather", {"city": QUOTING})])
 
