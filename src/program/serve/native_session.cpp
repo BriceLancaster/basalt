@@ -267,8 +267,9 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
     }
     std::string e;
     native_claim_slot(s.slot);
-    std::optional<basalt::core::SavedConversation> before;   // the state a failed reply goes back to
-    if (s.in_cells) {
+    // the state a failed reply goes back to; without RAM for it, the reply after a failed one reads the tokens again
+    std::optional<basalt::core::SavedConversation> before;
+    if (s.in_cells && capture_admit(native_copy_bytes(s), guard_park_floor())) {
         before.emplace();
         if (!native_capture(s, *before, e)) { reply_err("engine_error", e); return; }
     } else if (s.image) {
