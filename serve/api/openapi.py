@@ -355,6 +355,12 @@ def _paths() -> dict:
                                                         "responses": {"204": {"description": "dropped"}}}},
         "/v1/native/sessions/{session_id}/infer": {"post": post("Native", "nativeInfer", "continue a native session",
                                                                 "ControlRequest")},
+        "/v1/native/sessions/{session_id}/stop": {"post": {
+            "tags": ["Native"], "summary": "end a native session's running reply and undo it", "operationId": "nativeStop",
+            "responses": {"204": {"description": "asked, or nothing was running"}}}},
+        "/v1/native/sessions/{session_id}/tokens": {"post": {
+            "tags": ["Native"], "summary": "set a native session's tokens", "operationId": "nativeTokens",
+            "responses": {"204": {"description": "set"}, "400": _err(), "404": _err()}}},
         "/v1/native/sessions/{session_id}/state": {
             "get": {"tags": ["Native"], "summary": "export a native session image", "operationId": "nativeSave",
                     "responses": {"200": {"description": "BSLTKV01 bytes"}, "413": _err()}},

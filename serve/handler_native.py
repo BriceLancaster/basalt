@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -29,6 +30,18 @@ class NativeError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class NativeReply:
+    """A reply that was asked for and is not finished: what ends it, and whether `POST .../stop` did."""
+
+    def __init__(self, sid: str, cancel):
+        self.sid, self.cancel, self.stop_asked = sid, cancel, False
+
+
+def token_ids(value) -> bool:
+    return (isinstance(value, list) and bool(value)
+            and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in value))
 
 
 def check_state_size(size: int) -> None:
@@ -130,7 +143,14 @@ class NativeRoutes:
                 return self._json(200, created)
             parts = path.split("/")
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "infer":
-                return self._json(200, self._native_infer(parts[4], req))
+                return self._native_infer(parts[4], req)
+            if len(parts) == 6 and parts[3] == "sessions" and parts[5] in ("stop", "tokens"):
+                if parts[5] == "stop":
+                    self._native_stop(parts[4])
+                else:
+                    self._native_set_tokens(parts[4], req)
+                self.send_response(204)
+                return self.end_headers()
             self._json(404, {"error": {"message": "not found"}})
         except ClientGone:                               # it left while queued
             pass
@@ -195,21 +215,81 @@ class NativeRoutes:
                 f.write(piece)
                 length -= len(piece)
 
-    def _native_infer(self, sid: str, req: dict) -> dict:
-        prompt = req.get("prompt")
-        if not isinstance(prompt, str):
-            raise NativeError("invalid_request", "prompt: a string")
-        max_tokens = req.get("max_tokens", 128)
+    def _native_infer(self, sid: str, req: dict) -> None:
+        """Continues a session, answered whole or, with `stream`, as server-sent events. A reply whose client leaves, or that
+        `POST .../stop` ends, is undone."""
+        svc = self._native_service()
+        prompt, max_tokens, stop = req.get("prompt"), req.get("max_tokens", 128), req.get("stop")
+        if not isinstance(prompt, str) and not token_ids(prompt):
+            raise NativeError("invalid_request", "prompt: a string or a list of token ids")
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
             raise NativeError("invalid_request", "max_tokens: a positive integer")
-        stop = req.get("stop")
         if stop is not None and not isinstance(stop, str):
             raise NativeError("invalid_request", "stop: a string, or omitted")
-        temperature = req.get("temperature", 0)
+        try:
+            sampling = self._sampling_from_raw(req, kobold=False)
+        except ValueError as e:
+            raise NativeError("invalid_request", str(e)) from None
+        reply = NativeReply(sid, self._client_cancel())
+        svc.native_replies.append(reply)
+        stream, with_tokens, text = bool(req.get("stream")), bool(req.get("return_tokens")), []
+        try:
+            with self._native_turn() as engine:
+                if isinstance(prompt, str):
+                    if prompt and svc.text_start and any(s["session_id"] == sid and not s["tokens"]
+                                                         for s in engine.native_list()):
+                        prompt = svc.raw_text(prompt)
+                    prompt = svc.tok.encode(prompt, parse_special=True)
+                if not prompt:
+                    raise NativeError("invalid_request", "prompt: it has no tokens")
+                with contextlib.closing(engine.native_infer(sid, prompt, max_tokens, stop, sampling, reply.cancel,
+                                                            svc.tok)) as events:
+                    for kind, x in events:
+                        if kind == "piece" and not stream:
+                            text.append(x)
+                        elif kind == "piece":
+                            self._native_event({"text": x})
+                        elif kind == "ping" and stream:
+                            self._native_event(None)
+                        elif kind == "done":
+                            done = x
+        except ClientGone:                               # it left, or was stopped, while it waited for its turn
+            if not reply.stop_asked:
+                raise
+            done = {"prompt_tokens": 0, "completion_tokens": 0, "stopped": True}
+        except OSError:                                  # it left while it was written to
+            raise ClientGone from None
+        except Exception as e:
+            if not self.sse_open:
+                raise
+            return self._native_event(self._native_error(e)[1])
+        finally:
+            svc.native_replies.remove(reply)
+        if not with_tokens:
+            done.pop("tokens", None)
+        if stream:
+            return self._native_event({"done": True, **done})
+        self._json(200, {"text": "" if done["stopped"] else "".join(text), **done})
+
+    def _native_event(self, event: dict | None) -> None:
+        """One event of a streamed reply, None for a sign of life. The first sends the headers: a request refused before it
+        has a plain answer with its own status."""
+        self._sse()
+        self.wfile.write(b": keep-alive\n\n" if event is None else b"data: " + json.dumps(event).encode() + b"\n\n")
+        self.wfile.flush()
+
+    def _native_stop(self, sid: str) -> None:
+        for reply in list(self._native_service().native_replies):
+            if reply.sid == sid:
+                reply.stop_asked = True
+                reply.cancel.set()
+
+    def _native_set_tokens(self, sid: str, req: dict) -> None:
+        ids = req.get("tokens")
+        if ids != [] and not token_ids(ids):
+            raise NativeError("invalid_request", "tokens: a list of token ids")
         with self._native_turn() as engine:
-            if prompt and self.svc.text_start and any(s["session_id"] == sid and not s["tokens"] for s in engine.native_list()):
-                prompt = self.svc.raw_text(prompt)
-            return engine.native_infer(sid, prompt, max_tokens, stop, temperature, tok=self.svc.tok)
+            engine.native_tokens(sid, ids)
 
     @contextlib.contextmanager
     def _native_turn(self, model=None):
@@ -238,6 +318,9 @@ class NativeRoutes:
         return engine
 
     def _native_fail(self, e: Exception):
+        self._json(*self._native_error(e))
+
+    def _native_error(self, e: Exception) -> tuple[int, dict]:
         """The answer to a failed request: `error.code` names the reason, and STATUS gives its status."""
         msg = str(e)
         if isinstance(e, (NativeError, NativeRefused)):
@@ -251,5 +334,5 @@ class NativeRoutes:
         if code == "window_exceeded" and not msg.startswith(f"{WINDOW_EXCEEDED}: "):
             msg = f"{WINDOW_EXCEEDED}: {msg}"
         status = STATUS.get(code, 500)
-        self._json(status, {"error": {"type": "server_error" if status >= 500 else "invalid_request_error",
-                                      "code": code, "message": msg}})
+        return status, {"error": {"type": "server_error" if status >= 500 else "invalid_request_error",
+                                  "code": code, "message": msg}}

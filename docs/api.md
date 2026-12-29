@@ -48,6 +48,15 @@ check that both pages still render.
   opening token, as [raw completions](configuration/sampling.md) do. `GET` and `PUT .../state` export and import
   the opaque `BSLTKV01` image, 32 GiB at most either way. `DELETE` drops the session. `GET /v1/native/geometry?model=` reports measured
   geometry: `kv_bytes_per_token`, how many sessions fit at once (`slots`) and the largest `n_ctx` (`window`).
+- `.../infer` takes `prompt` (a string, or a list of token ids), `max_tokens`, `stop` and the
+  [sampling fields](configuration/sampling.md) of `/v1/completions`; without a `temperature` it is greedy. It answers
+  `text`, `prompt_tokens`, `completion_tokens` and `stopped`, and with `return_tokens` the ids the session gained as `tokens`.
+- With `stream` a reply comes as server-sent events: `{"text": ...}` for each piece, then `{"done": true, ...}` with the
+  other fields, or `{"error": ...}`. A request refused before the first piece has a plain answer with its own status.
+- `POST .../stop` ends the session's running or waiting reply, and so does a client that leaves. The session is then as it
+  was before that request, and the answer says `"stopped": true`.
+- `POST .../tokens` with `{"tokens": [...]}` replaces what a session holds, for example with the ids that replies
+  returned. The next `infer` reads them.
 - An image belongs to the model it was exported from, named by the SHA-256 of each section that the `.basalt` file's
   table records: it imports after the file was moved, renamed or split, and not into another model. The KV format, the
   `n_ctx` and the image's format version must match too.

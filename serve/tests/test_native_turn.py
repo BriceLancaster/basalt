@@ -118,7 +118,8 @@ class NativeTurn(test_parallel.ParallelCase):
                 run()
                 self.assertEqual(chat.result(30), LONG)
         ran = [(f[0], f[3]) for f in self.log_lines() if f[1] == "native"]
-        self.assertEqual(ran, [("CREATE", "0"), ("CREATE", "0"), ("INFER", "0"), ("SAVE", "0"), ("LOAD", "0")])
+        self.assertEqual(ran, [("CREATE", "0"), ("CREATE", "0"), ("INFER", "0"), ("KEEP", "0"),
+                               ("SAVE", "0"), ("LOAD", "0")])
 
     def test_a_refused_infer_answers_at_once_and_frees_the_engine(self):
         def check():
@@ -136,7 +137,9 @@ class NativeTurn(test_parallel.ParallelCase):
             with mock.patch("serve.engine.process_control.Detokenizer") as detok:
                 detok.return_value.push.side_effect = RuntimeError("boom")
                 with self.assertRaises(RuntimeError), self.svc.native_turn(threading.Event()):
-                    self.engine.native_infer("s1", "LONGREPLY please", 64, None, 0, tok=self.svc.tok)
+                    list(self.engine.native_infer("s1", self.svc.tok.encode("LONGREPLY please"), 64, None, {},
+                                                  threading.Event(), self.svc.tok))
+            self.assertEqual([f[0] for f in self.log_lines() if f[1] == "native"][-1], "UNDO")
             self.assertEqual(self.content("short"), SHORT)
         self.on_each_engine(check)
 
