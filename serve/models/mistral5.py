@@ -370,6 +370,7 @@ class Mistral5(Dialect):
     in_engine_vision = True
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
+    opens_thinking = True             # [THINK] is the model's own first token
     capped_finish = True
     late_system = True                # the instruct tokenizer writes a system prompt wherever the conversation holds one
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

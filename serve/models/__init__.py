@@ -48,6 +48,7 @@ class Dialect:
     terse_block = False                     # the template has the Qwen Sharp terse block switch (`terse`)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
+    opens_thinking = False                  # the model writes its own thinking opener, and its parser starts in the answer
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
