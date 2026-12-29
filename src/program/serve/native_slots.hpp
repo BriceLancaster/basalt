@@ -24,12 +24,19 @@ struct NativeSession {
     std::vector<int32_t> ids;
     bool in_cells = false;                                ///< the slot's cells and running state hold `ids`
     std::optional<basalt::core::SavedConversation> image; ///< the state of `ids`, kept while they are not in the cells
+    /// What the session held before its last reply: the tokens, and their state where the engine had it.
+    struct Turn {
+        std::vector<int32_t> ids;
+        std::optional<basalt::core::SavedConversation> image;
+    };
+    std::optional<Turn> before;                           ///< from a reply's DONE to its KEEP or UNDO
 
     /// Its cells hold `tokens` now; a copy of an earlier state is of no more use.
     void enter(std::vector<int32_t> tokens) {
         ids = std::move(tokens);
         in_cells = !ids.empty();
         image.reset();
+        before.reset();
     }
     /// Its cells go to someone else. Without a copy the next reply reads `ids` again.
     void leave(std::optional<basalt::core::SavedConversation> copy) {

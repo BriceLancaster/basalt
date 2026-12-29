@@ -179,6 +179,7 @@ public:
     void native_load(const std::string& id, NativeSession& s, const std::string& path);
     Flow native_request(const NativeSession& s, std::vector<int32_t>& tokens);
     void native_infer(NativeSession& s, int64_t max_new, const std::string& rest);
+    void native_go_back(NativeSession& s, NativeSession::Turn turn);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because

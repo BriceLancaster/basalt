@@ -164,39 +164,41 @@ class MockEngine:
             raise NativeRefused("size mismatch: n_ctx", "size_mismatch")
         slot["ids"] = list(data.get("ids") or [])
 
-    def native_infer(self, sid, prompt, max_tokens, stop, temperature, tok=None):
+    def native_tokens(self, sid, ids):
         slot = self.native_sessions.get(sid)
         if slot is None:
             raise NativeRefused("unknown native session", "session_not_found")
-        tok = tok or self.tok
-        add = tok.encode(prompt, parse_special=True)
-        if not add:
-            raise ValueError("prompt tokenized to zero tokens")
-        if len(slot["ids"]) + len(add) + int(max_tokens) > slot["n_ctx"]:
+        slot["ids"] = list(ids)
+
+    def native_infer(self, sid, ids, max_tokens, stop, sampling, cancel, tok):
+        slot = self.native_sessions.get(sid)
+        if slot is None:
+            raise NativeRefused("unknown native session", "session_not_found")
+        if len(slot["ids"]) + len(ids) + int(max_tokens) > slot["n_ctx"]:
             raise NativeRefused("WINDOW_EXCEEDED: context overflow", "window_exceeded")
-        before = list(slot["ids"])
-        if prompt == "FAIL":
-            slot["ids"] = before
-            raise ValueError("infer failed")
-        slot["ids"].extend(add)
-        cancel = threading.Event()
-        out_ids = []
         from serve.util.text import Detokenizer, StopMatcher
         detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
-        text, stop_sent = "", False
+        added, stop_sent, stands = list(ids), False, False
+        self.native_sampling = sampling
+        slot["ids"] = slot["ids"] + added
         try:
-            for t in self._run(add, int(max_tokens), {"temperature": temperature}, cancel):
+            for t in self._run(ids, int(max_tokens), sampling, cancel):
                 if t is None:
                     continue
-                out_ids.append(t)
+                added.append(t)
                 slot["ids"].append(t)
-                piece = detok.push(t)
-                text += stops.push(piece)
+                piece = stops.push(detok.push(t))
                 if stops.hit is not None and not stop_sent:
-                    text += stops.hit
+                    piece += stops.hit
                     stop_sent = True
                     # Keep reading the rest of the script, as the engine can emit more tokens before STOP lands.
-        except Exception:
-            slot["ids"] = before
-            raise
-        return {"text": text, "prompt_tokens": len(add), "completion_tokens": len(out_ids)}
+                if piece:
+                    yield "piece", piece
+            stands = not cancel.is_set()
+            if stands and (rest := stops.flush()):
+                yield "piece", rest
+        finally:
+            if not stands:
+                del slot["ids"][len(slot["ids"]) - len(added):]
+        facts = {"prompt_tokens": len(ids), "completion_tokens": len(added) - len(ids), "stopped": not stands}
+        yield "done", {**facts, "tokens": added} if stands else facts

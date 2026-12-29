@@ -1,9 +1,11 @@
 """Native session HTTP API: create, infer, save, load, drop, geometry, size mismatch, window overflow."""
+import http.client
 import json
 import os
 import queue
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -61,6 +63,7 @@ class NativeApi(unittest.TestCase):
         self.assertGreater(geo["training_ctx"], 0)
         self.assertGreater(geo["slots"], 0)
         self.assertGreater(geo["window"], 0)
+        self.assertEqual(geo["infer"], ["sampling", "stream", "tokens"])
 
         status, _, raw = self.call("POST", "/v1/native/sessions", {"model": "mock", "n_ctx": 256})
         self.assertEqual(status, 200)
@@ -275,26 +278,197 @@ class NativeLines(unittest.TestCase):
             self.assertEqual((e.exception.code, str(e.exception)), (code, message))
 
 
-class NativeInferStop(unittest.TestCase):
-    """ProcessEngine native infer includes the stop string once, even if more tokens arrive before STOP lands."""
+class NativeReplies(unittest.TestCase):
+    """Streaming, stopping and undoing a reply over HTTP, with an engine that waits between tokens."""
 
-    def test_stop_string_is_not_duplicated_when_tokens_follow(self):
-        tok = ByteTokenizer()
-        engine = ProcessEngine("missing-executable", [], lazy=True)
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = MockEngine(self.tok, "one two three")
+        self.svc = Service(self.engine, self.tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.port = self.httpd.server_address[1]
+        self.sid = self.post("/v1/native/sessions", {"n_ctx": 256})[1]["session_id"]
+
+    def open(self, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(c.close)
+        c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+        return c, c.getresponse()
+
+    def post(self, path, body):
+        raw = (answer := self.open(path, body)[1]).read()
+        return answer.status, json.loads(raw) if raw else None
+
+    def infer(self, **body):
+        return self.post(f"/v1/native/sessions/{self.sid}/infer", {"prompt": "ask", "max_tokens": 64, **body})
+
+    def held(self):
+        return self.tok.decode(self.engine.native_sessions[self.sid]["ids"])
+
+    @staticmethod
+    def events(response):
+        return [json.loads(line[6:]) for line in response.read().decode().splitlines() if line.startswith("data: ")]
+
+    def wait_for(self, what):
+        deadline = time.monotonic() + 5
+        while not what():
+            self.assertLess(time.monotonic(), deadline, "it never happened")
+            time.sleep(0.005)
+
+    def test_a_stream_has_the_whole_reply_in_pieces(self):
+        whole = self.infer(return_tokens=True)[1]
+        self.assertEqual(self.engine.native_sessions[self.sid]["ids"], whole["tokens"])
+        _, r = self.open(f"/v1/native/sessions/{self.sid}/infer",
+                         {"prompt": "ask", "max_tokens": 64, "stream": True, "return_tokens": True})
+        self.assertIn("text/event-stream", r.headers["Content-Type"])
+        *pieces, last = self.events(r)
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual("".join(p["text"] for p in pieces), whole.pop("text"))
+        self.assertEqual(last, {"done": True, **whole})
+
+    def test_a_refusal_before_the_stream_keeps_its_status(self):
+        for body, code in (({"max_tokens": 300}, "window_exceeded"), ({"prompt": ""}, "invalid_request"),
+                           ({"prompt": [1, -1]}, "invalid_request"), ({"top_p": 3}, "invalid_request")):
+            with self.subTest(body=body):
+                status, answer = self.infer(stream=True, **body)
+                self.assertEqual((status, answer["error"]["code"]), (400, code))
+        self.assertEqual(self.post("/v1/native/sessions/gone/infer", {"prompt": "x", "stream": True})[0], 404)
+
+    def test_a_stop_ends_the_reply_and_undoes_it(self):
+        self.infer()
+        before = self.held()
+        self.engine.delay = 0.05
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                c, box = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10), []
+                self.addCleanup(c.close)
+                c.request("POST", f"/v1/native/sessions/{self.sid}/infer",
+                          json.dumps({"prompt": "more", "max_tokens": 64, "stream": stream}),
+                          {"Content-Type": "application/json"})
+                self.wait_for(lambda: len(self.held()) > len(before) + 5)
+                self.assertEqual(self.post(f"/v1/native/sessions/{self.sid}/stop", {})[0], 204)
+                answer = c.getresponse()
+                box = self.events(answer)[-1] if stream else json.loads(answer.read())
+                self.assertTrue(box["stopped"])
+                self.assertNotIn("tokens", box)
+                self.assertEqual(self.held(), before)
+        self.assertEqual(self.svc.native_replies, [])
+        self.assertEqual(self.post(f"/v1/native/sessions/{self.sid}/stop", {})[0], 204)     # nothing to stop
+
+    def test_a_client_that_leaves_ends_its_reply_and_undoes_it(self):
+        self.infer()
+        before = self.held()
+        self.engine.delay = 0.05
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                c.request("POST", f"/v1/native/sessions/{self.sid}/infer",
+                          json.dumps({"prompt": "more", "max_tokens": 64, "stream": stream}),
+                          {"Content-Type": "application/json"})
+                self.wait_for(lambda: len(self.held()) > len(before) + 5)
+                c.close()
+                self.wait_for(lambda: not self.svc.native_replies)
+                self.assertEqual(self.held(), before)
+
+    def test_a_reply_stopped_in_the_queue_never_runs(self):
+        with self.svc.native_turn(threading.Event()):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            self.addCleanup(c.close)
+            c.request("POST", f"/v1/native/sessions/{self.sid}/infer", json.dumps({"prompt": "ask"}),
+                      {"Content-Type": "application/json"})
+            self.wait_for(lambda: self.svc.native_replies)
+            self.post(f"/v1/native/sessions/{self.sid}/stop", {})
+        answer = json.loads(c.getresponse().read())
+        self.assertEqual((answer["stopped"], answer["completion_tokens"], self.held()), (True, 0, ""))
+
+    def test_token_ids_go_in_and_come_out(self):
+        first = self.infer(return_tokens=True)[1]["tokens"]
+        self.post("/v1/native/sessions", {"n_ctx": 256})
+        sid = [s for s in self.engine.native_sessions if s != self.sid][0]
+        self.assertEqual(self.post(f"/v1/native/sessions/{sid}/tokens", {"tokens": first})[0], 204)
+        self.assertEqual(self.engine.native_sessions[sid]["ids"], first)
+        self.assertEqual(self.post(f"/v1/native/sessions/{sid}/tokens", {"tokens": "x"})[0], 400)
+        text = self.infer(prompt=self.tok.encode("ask"), return_tokens=True)[1]
+        self.assertEqual(text["tokens"], first)
+
+    def test_sampling_options_reach_the_engine(self):
+        self.infer(temperature=0.7, top_p=0.9, top_k=20, seed=5)
+        self.assertEqual(ProcessEngine.sampling_keys(self.engine.native_sampling),
+                         " temperature=0.7 top_p=0.9 top_k=20 seed=5")
+        self.infer(temperature=0)
+        self.assertEqual(ProcessEngine.sampling_keys(self.engine.native_sampling), "")
+
+
+class NativeReplyLines(unittest.TestCase):
+    """ProcessEngine reads a native reply's lines, and settles it with KEEP or UNDO."""
+
+    def setUp(self):
+        self.tok = ByteTokenizer()
+        self.engine = engine = ProcessEngine("missing-executable", [], lazy=True)
         engine.ended = False
-        written = []
+        self.written = []
         engine.alive = lambda: True
         engine._died = lambda: RuntimeError("dead")
-        lines = queue.Queue()
-        stdin = SimpleNamespace(write=written.append, flush=lambda: None)
-        engine._run = SimpleNamespace(proc=SimpleNamespace(stdin=stdin), wlock=threading.Lock(), lines=lines,
+        self.lines = queue.Queue()
+        stdin = SimpleNamespace(write=self.wrote, flush=lambda: None)
+        engine._run = SimpleNamespace(proc=SimpleNamespace(stdin=stdin), wlock=threading.Lock(), lines=self.lines,
                                       native_q=queue.Queue())
-        for piece in ("hello", "\nUser:", "tail"):
-            for t in tok.encode(piece):
-                lines.put(f"T {t}")
-        lines.put("DONE 3 1 0 0 stop")
-        reply = engine._native_infer_run("NSESSION INFER s1 8 temp=0 1", [1], 8, "\nUser:", tok)
-        self.assertEqual(reply["text"], "hello\nUser:")
-        self.assertEqual(reply["text"].count("\nUser:"), 1)
-        self.assertEqual(reply["completion_tokens"],
-                         len(tok.encode("hello")) + len(tok.encode("\nUser:")) + len(tok.encode("tail")))
+        self.settled = []
+        engine._native_reply = lambda command: self.settled.append(command) or "NSESSION OK KEEP s1 1 104 105"
+
+    def wrote(self, text):
+        self.written.append(text)
+        if text == "STOP\n":
+            self.lines.put("DONE 1 1 0 0 stop")
+
+    def say(self, *pieces):
+        for piece in pieces:
+            for t in self.tok.encode(piece):
+                self.lines.put(f"T {t}")
+
+    def infer(self, stop=None, cancel=None):
+        return self.engine.native_infer("s1", [1], 8, stop, {"temperature": 0.5}, cancel or threading.Event(), self.tok)
+
+    def test_the_stop_string_comes_once_when_tokens_follow_it(self):
+        self.say("hello", "\nUser:", "tail")
+        *pieces, (_, done) = self.infer(stop="\nUser:")
+        self.assertEqual("".join(p for _, p in pieces), "hello\nUser:")
+        self.assertEqual(done["completion_tokens"], len("hello\nUser:tail"))
+        self.assertEqual(self.written[0], "NSESSION INFER s1 8 temperature=0.5 1\n")
+        self.assertEqual(self.written.count("STOP\n"), 1)
+        self.assertEqual((self.settled, done["tokens"]), (["NSESSION KEEP s1"], [1, 104, 105]))
+
+    def test_text_that_only_looked_like_the_stop_string_is_kept(self):
+        self.say("hello\nUs")
+        self.lines.put("DONE 1 1 0 0 stop")
+        self.assertEqual("".join(p for kind, p in self.infer(stop="\nUser:") if kind == "piece"), "hello\nUs")
+
+    def test_a_cancelled_reply_is_undone(self):
+        cancel = threading.Event()
+        self.say("hello")
+        events = self.infer(cancel=cancel)
+        next(events)
+        cancel.set()
+        (_, done), = events
+        self.assertTrue(done["stopped"])
+        self.assertEqual(self.settled, ["NSESSION UNDO s1"])
+
+    def test_a_reply_nobody_reads_to_its_end_is_undone(self):
+        self.say("hello")
+        events = self.infer()
+        next(events)
+        events.close()
+        self.assertIn("STOP\n", self.written)
+        self.assertEqual(self.settled, ["NSESSION UNDO s1"])
+
+    def test_a_long_silence_shows_signs_of_life(self):
+        self.engine.NATIVE_BEAT_S = 0.01
+        self.assertEqual(next(self.infer()), ("ping", None))
+
+    def test_a_refusal_has_nothing_to_undo(self):
+        self.lines.put("ERR WINDOW_EXCEEDED context_overflow prompt=9 max_new=8 context=8: WINDOW_EXCEEDED")
+        with self.assertRaises(NativeRefused):
+            next(self.infer())
+        self.assertEqual((self.settled, self.written[1:]), ([], []))

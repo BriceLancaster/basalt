@@ -406,6 +406,52 @@ void test_a_failed_reply_leaves_the_session_as_it_was(bool chat_before) {
     CHECK(g.ids("a") == undisturbed());
 }
 
+void test_an_undone_reply_leaves_the_session_as_it_was(bool chat_before) {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native("UNDO a");     // nothing to undo yet
+    g.native(kFirst);
+    g.native("UNDO a");     // the first reply: the session is empty again
+    CHECK(g.ids("a").empty() && !g.rt->native_.find("a")->before);
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    if (chat_before) g.chat(0, 500, 300);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+    g.native("UNDO a");
+    CHECK(g.ids("a") == first);
+    CHECK(g.saved("a") == first);
+    const int64_t before = g.pool.read;
+    g.native("UNDO a");     // one reply goes back, no further
+    CHECK(g.ids("a") == first);
+    g.native(kSecond);
+    CHECK(g.pool.read - before < 60);   // the state came back, the tokens were not read again
+    g.native("KEEP a");
+    CHECK(!g.rt->native_.find("a")->before);
+    g.native("UNDO a");
+    CHECK(g.ids("a") == undisturbed());
+}
+
+void test_a_session_goes_on_from_the_tokens_it_is_given() {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    g.native("DROP a");
+    g.native("CREATE a 2048");
+    std::string given = "TOKENS a";
+    for (const int32_t t : first) given += " " + std::to_string(t);
+    g.native(given);
+    CHECK(g.ids("a") == first);
+    g.native("TOKENS a 5 1000");        // 1000 is past the vocabulary
+    g.native("TOKENS a 5 x");
+    g.native("TOKENS a" + Engine::words(1, 2048));
+    CHECK(g.ids("a") == first);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+    CHECK(g.saved("a") == g.ids("a"));
+}
+
 void test_each_slot_keeps_its_own_session() {
     Engine g(2);
     g.native("CREATE a 2048");
@@ -530,6 +576,9 @@ void all_tests() {
     test_a_save_belongs_to_the_contents_of_its_pack();
     test_a_failed_reply_leaves_the_session_as_it_was(false);
     test_a_failed_reply_leaves_the_session_as_it_was(true);
+    test_an_undone_reply_leaves_the_session_as_it_was(false);
+    test_an_undone_reply_leaves_the_session_as_it_was(true);
+    test_a_session_goes_on_from_the_tokens_it_is_given();
     test_each_slot_keeps_its_own_session();
     test_a_short_pool_takes_an_idle_session();
     test_a_reply_needs_no_ram_for_a_copy_of_the_session();

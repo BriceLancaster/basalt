@@ -24,6 +24,7 @@ COVERED = set(POST_ONLY_PATHS) | {
     "/v1/native/sessions/{session_id}/save", "/v1/native/sessions/{session_id}/load",
     "/v1/answer_now", "/apply-template",
     "/v1/native/sessions", "/v1/native/sessions/{session_id}", "/v1/native/sessions/{session_id}/infer",
+    "/v1/native/sessions/{session_id}/stop", "/v1/native/sessions/{session_id}/tokens",
     "/v1/native/sessions/{session_id}/state", "/v1/native/geometry",
 }
 

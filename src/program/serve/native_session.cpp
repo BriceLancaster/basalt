@@ -72,7 +72,7 @@ void reply_err(const char* code, const std::string& e) {
     std::fflush(stdout);
 }
 
-constexpr const char* kCommands = "expected NSESSION CREATE/LIST/DROP/INFER/SAVE/LOAD";
+constexpr const char* kCommands = "expected NSESSION CREATE/LIST/DROP/INFER/KEEP/UNDO/TOKENS/SAVE/LOAD";
 
 std::string native_kv_format(const basalt::program::CommonOptions& o) {
     return o.kv.empty() ? std::string("default") : o.kv;
@@ -246,6 +246,17 @@ Flow SessionRuntime::native_request(const NativeSession& s, std::vector<int32_t>
     return flow;
 }
 
+/// The session as it was at `turn`. Where its state is missing or RAM will not give it back, the next reply reads the tokens.
+void SessionRuntime::native_go_back(NativeSession& s, NativeSession::Turn turn) {
+    std::string e;
+    s.before.reset();
+    s.ids = std::move(turn.ids);
+    s.leave(std::nullopt);
+    if (!turn.image) return;
+    native_claim_slot(s.slot);
+    if (!native_restore(s, *turn.image, e)) s.leave(std::move(turn.image));
+}
+
 void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::string& rest) {
     std::string keys;
     std::vector<int32_t> add;
@@ -258,6 +269,7 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
         }
     }
     if (add.empty()) { reply_err("bad_request", "empty prompt"); return; }
+    s.before.reset();
     const size_t prompt = s.ids.size() + add.size();
     if ((int64_t) prompt + max_new > std::min<int64_t>(s.n_ctx, o.max_context)) {
         std::printf("ERR WINDOW_EXCEEDED context_overflow prompt=%zu max_new=%lld context=%lld: WINDOW_EXCEEDED\n",
@@ -284,12 +296,13 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
     for (const int32_t t : add) line += " " + std::to_string(t);
     std::vector<int32_t> tokens;
     const Flow flow = native_request(s, tokens);
+    NativeSession::Turn turn{std::move(s.ids), std::move(before)};
     if (flow != Flow::error && tokens.size() >= prompt) {
         s.enter(std::move(tokens));
+        s.before = std::move(turn);
         return;
     }
-    s.leave(std::nullopt);
-    if (before && !native_restore(s, *before, e)) s.leave(std::move(before));
+    native_go_back(s, std::move(turn));
 }
 
 /// The session's state into the file at `path`. Cells the model reads in place go there a piece at a time; another model's
@@ -472,6 +485,38 @@ void SessionRuntime::native_command(const std::string& cmd) {
     if (op == "DROP") {
         native_.drop(id);
         std::printf("NSESSION OK DROP %s\n", id.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    if (op == "KEEP") {   // the last reply stands: the answer names the tokens it added, prompt and all
+        if (!s.before) { reply_err("bad_request", "no reply to keep"); return; }
+        std::string added;
+        for (size_t i = s.before->ids.size(); i < s.ids.size(); ++i) added += " " + std::to_string(s.ids[i]);
+        s.before.reset();
+        std::printf("NSESSION OK KEEP %s%s\n", id.c_str(), added.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    if (op == "UNDO") {
+        if (!s.before) { reply_err("bad_request", "no reply to undo"); return; }
+        native_go_back(s, std::move(*s.before));
+        std::printf("NSESSION OK UNDO %s\n", id.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    if (op == "TOKENS") {   // the session holds these from now on, and its next reply reads them
+        std::vector<int32_t> ids;
+        for (long long t = 0; in >> t;) {
+            if (t < 0 || t >= model_.desc().n_vocab) { reply_err("bad_request", "a token outside the vocabulary"); return; }
+            ids.push_back((int32_t) t);
+        }
+        if (!in.eof()) { reply_err("bad_request", "NSESSION TOKENS <id> <ids>"); return; }
+        if ((int64_t) ids.size() >= std::min<int64_t>(s.n_ctx, o.max_context)) {
+            reply_err("window_exceeded", "WINDOW_EXCEEDED: the tokens fill the session's context");
+            return;
+        }
+        native_go_back(s, {std::move(ids), std::nullopt});
+        std::printf("NSESSION OK TOKENS %s\n", id.c_str());
         std::fflush(stdout);
         return;
     }

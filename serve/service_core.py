@@ -395,6 +395,7 @@ class ServiceCore:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.text_start = ""                             # the token a raw prompt opens with, from the pack ("": none)
+        self.native_replies: list = []                   # the native replies asked for and not finished
         self._stop_ids = None
 
     def raw_text(self, text: str) -> str:
