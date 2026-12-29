@@ -1,12 +1,14 @@
 // src/program/serve/native_session.cpp - named native sessions: create, list, infer, save, load, drop, and geometry.
 #include "session_runtime.hpp"
 
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/native_kv.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
-#include <fstream>
 #include <sstream>
 
 namespace basalt::program::serve {
@@ -25,25 +27,43 @@ std::string native_pack_id(const basalt::core::ModelFile& file) {
     return basalt::program::sha256_hex(all);
 }
 
-bool native_write_file(const std::string& path, const std::vector<uint8_t>& bytes, std::string& e) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) { e = "cannot write the session image"; return false; }
-    if (!bytes.empty()) out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
-    if (!out) { e = "cannot write the session image"; return false; }
-    return true;
+constexpr uint64_t kNativeSyncBytes = 64ull << 20;     // written before the device has to take it, so RAM never holds more
+constexpr uint64_t kNativeDiskRoom = 256ull << 20;     // left free beside an image
+
+std::string mib(uint64_t bytes) { return std::to_string((bytes + (1ull << 20) - 1) >> 20) + " MiB"; }
+
+/// `src` into the file at `path`, a piece at a time. Its pages leave the OS cache as they reach the device.
+bool native_write_file(const std::string& path, const basalt::core::NativeKvIdentity& id,
+                       const basalt::core::ConversationSource& src, std::string& e) {
+    const int fd = basalt::platform::open_write_utf8(path);
+    if (fd < 0) { e = "cannot write the session image"; return false; }
+    uint64_t at = 0, synced = 0;
+    bool wrote = true;
+    const auto sync = [&] {
+        if (!basalt::platform::sync_fd(fd)) return false;
+        basalt::platform::advise_dontneed(fd, synced, at - synced);
+        synced = at;
+        return true;
+    };
+    const bool ok = basalt::core::native_kv_write(id, src, [&](const uint8_t* p, size_t n) {
+        wrote = basalt::platform::pwrite_all(fd, p, n, at);
+        at += n;
+        if (wrote && at - synced >= kNativeSyncBytes) wrote = sync();
+        basalt::core::progress_beat();
+        return wrote;
+    }) && (wrote = sync());
+    basalt::platform::close_fd(fd);
+    if (ok) return true;
+    (void) basalt::platform::remove_file(path);
+    e = wrote ? "copying the session's cells failed" : "cannot write the session image";
+    return false;
 }
 
-bool native_read_file(const std::string& path, std::vector<uint8_t>& bytes, std::string& e) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) { e = std::string(basalt::core::kNativeKvSizeMismatch) + ": truncated"; return false; }
-    in.seekg(0, std::ios::end);
-    const auto n = in.tellg();
-    if (n < 0) { e = std::string(basalt::core::kNativeKvSizeMismatch) + ": truncated"; return false; }
-    bytes.resize((size_t) n);
-    in.seekg(0, std::ios::beg);
-    if (!bytes.empty()) in.read((char*) bytes.data(), (std::streamsize) bytes.size());
-    if (!in) { e = std::string(basalt::core::kNativeKvSizeMismatch) + ": truncated"; return false; }
-    return true;
+/// What is left of a command's line: a path may hold spaces.
+std::string rest_of(std::istringstream& in) {
+    std::string s;
+    std::getline(in >> std::ws, s);
+    return s;
 }
 
 /// The refusal of a command: `code` is for programs, the rest for people.
@@ -82,6 +102,32 @@ void SessionRuntime::native_claim_slot(int slot) {
     if (slot == 0 && (!live.empty() || !checks.empty())) clear_solo_book();
 }
 
+/// What native_capture of `s` takes in RAM.
+size_t SessionRuntime::native_copy_bytes(const NativeSession& s) const {
+    const basalt::model::ModelSession& cells = *sessions_[(size_t) s.slot];
+    return cells.running_bytes() + cells.cells_bytes((int64_t) s.ids.size()) + s.ids.size() * sizeof(int32_t);
+}
+
+/// Whether RAM takes the `need` bytes of a save or a load; `e` gets the figures when not. One that moves the session in
+/// `pieces` needs about what a request allocates, so it is refused where a running request would stop. A whole copy
+/// leaves --ram-reserve-mib free.
+bool SessionRuntime::native_admit(uint64_t need, bool pieces, std::string& e) {
+    basalt::core::Admission a;
+    bool ok = false;
+    if (pieces) {
+        const auto floor = basalt::core::ConversationFloor::from_reserve(basalt::platform::ram_hard_floor(guard_floor));
+        const auto now = basalt::core::conversation_memory_reading(floor);
+        ok = basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical &&
+             (!now || basalt::core::conversation_memory_admit(now->available, need, now->floor));
+        if (now) { a.available = now->available; a.floor = now->floor; }
+    } else {
+        ok = capture_admit(need, guard_park_floor(), &a);
+    }
+    if (!ok) e = "RAM is short for the session image: it takes " + mib(need) + " beside the " + mib(a.floor) +
+                 " kept free, and " + mib(a.available) + " are free";
+    return ok;
+}
+
 /// Slot `slot`'s cells are about to go to a chat, or back to the pool: the native session they hold leaves with a copy of
 /// its state while RAM admits one. Its next reply or save uses the copy; without one the reply reads its tokens again.
 void SessionRuntime::native_leave_cells(int slot) {
@@ -89,11 +135,9 @@ void SessionRuntime::native_leave_cells(int slot) {
     if (s == nullptr) return;
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
-    basalt::model::ModelSession& cells = *sessions_[(size_t) slot];
-    const size_t need = cells.running_bytes() + cells.cells_bytes((int64_t) s->ids.size()) + s->ids.size() * sizeof(int32_t);
     std::optional<basalt::core::SavedConversation> copy;
     std::string why = "RAM is short";
-    if (capture_admit(need, guard_park_floor())) {
+    if (capture_admit(native_copy_bytes(*s), guard_park_floor())) {
         copy.emplace();
         if (!native_capture(*s, *copy, why)) copy.reset();
     }
@@ -128,9 +172,11 @@ bool SessionRuntime::native_capture(const NativeSession& s, basalt::core::SavedC
     return ok;
 }
 
-/// `image` into the session's own slot, which native_claim_slot emptied. A failure leaves its tokens as they were and its
-/// cells to no one.
-bool SessionRuntime::native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e) {
+/// `image` into the session's own slot, which native_claim_slot emptied; with `cells`, they come from that read and
+/// `image` has their shapes alone. A failure leaves its tokens as they were and its cells to no one; `refused` tells one
+/// that is the KV pool's, not the image's.
+bool SessionRuntime::native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e,
+                                    basalt::core::ConversationKvRead* cells, bool* refused) {
     s.in_cells = false;
     const int64_t positions = (int64_t) image.live.ids.size();
     if (positions == 0) {
@@ -145,10 +191,11 @@ bool SessionRuntime::native_restore(NativeSession& s, const basalt::core::SavedC
         return false;
     }
     basalt::model::Result r = pool_back(s.slot, positions, s.slot != 0);
-    if (r.ok()) r = session().restore_cells(image.kv, positions);
+    if (r.ok()) r = cells ? session().restore_cells_read(image.kv, *cells, positions) : session().restore_cells(image.kv, positions);
     if (r.ok()) r = restore_running_from(image.live.state_a, positions);
     if (r.ok()) r = session().set_history(image.live.ids.data(), positions);
     set_active(active);
+    if (refused) *refused = r.status == basalt::model::Status::Refused;
     if (!r.ok()) { e = r.message; return false; }
     s.enter(image.live.ids);
     return true;
@@ -244,6 +291,128 @@ void SessionRuntime::native_infer(NativeSession& s, int64_t max_new, const std::
     if (before && !native_restore(s, *before, e)) s.leave(std::move(before));
 }
 
+/// The session's state into the file at `path`. Cells the model reads in place go there a piece at a time; another model's
+/// are copied to RAM first. The session stays as it was, whatever happens to the file.
+void SessionRuntime::native_save(const std::string& id, const NativeSession& s, const std::string& path) {
+    if (!s.has_state()) {
+        reply_err("state_not_held", "a chat took the session's cells and RAM kept no copy; its next reply reads its tokens again");
+        return;
+    }
+    const auto t0 = Clock::now();
+    std::string e;
+    const bool from_cells = !s.image && s.in_cells;
+    const bool pieces = from_cells && sessions_[(size_t) s.slot]->streams_cells();
+    if (from_cells && !native_admit(pieces ? sessions_[(size_t) s.slot]->running_bytes() + basalt::core::kNativeKvPiece
+                                           : native_copy_bytes(s), pieces, e)) {
+        reply_err("ram_short", e);
+        return;
+    }
+    ckd_finish();   // a turn checkpoint's state may still be on its way to the host
+    const int active = active_;
+    set_active(s.slot);
+    basalt::core::SavedConversation held;   // what of the state is in RAM: with `pieces`, the running state alone
+    basalt::model::Result r;
+    bool ok = true;
+    if (pieces) r = save_running_now(held.live.state_a, (int64_t) s.ids.size());
+    else if (from_cells) ok = native_capture(s, held, e);
+    basalt::core::ConversationSource src = basalt::core::conversation_image_source(s.image ? *s.image : held);
+    src.ids = &s.ids;
+    if (pieces && r.ok()) r = session().cells_source(src.kv, (int64_t) s.ids.size());
+    if (!r.ok()) { e = r.message; ok = false; }
+    const char* code = "engine_error";
+    uint64_t bytes = 0;
+    if (ok) {
+        const auto ident = native_identity(s.n_ctx);
+        bytes = basalt::core::native_kv_bytes(ident, src);
+        const uint64_t room = basalt::platform::disk_free_bytes(path.substr(0, path.find_last_of("/\\") + 1));
+        if (room > 0 && room < bytes + kNativeDiskRoom) {
+            ok = false;
+            code = "disk_short";
+            e = "the disk is short for the session image: it takes " + mib(bytes) + ", and " + mib(room) + " are free";
+        } else {
+            ok = native_write_file(path, ident, src, e);
+        }
+    }
+    set_active(active);
+    if (!ok) { reply_err(code, e); return; }
+    basalt::log::info("basalt serve", "slot %d's native session of %zu tokens saved to a file (%.0f MiB%s) in %.0f ms", s.slot,
+                      s.ids.size(), (double) bytes / 1048576.0, pieces ? ", in pieces" : "",
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    std::printf("NSESSION OK SAVE %s bytes=%llu\n", id.c_str(), (unsigned long long) bytes);
+    std::fflush(stdout);
+}
+
+/// The file at `path` into the session. Everything that can be checked is, before the slot's cells are touched, and the
+/// file is only read: a load that fails can be tried again.
+void SessionRuntime::native_load(const std::string& id, NativeSession& s, const std::string& path) {
+    const auto t0 = Clock::now();
+    const auto mismatch = [](const std::string& why) {
+        const bool said = why.find(basalt::core::kNativeKvSizeMismatch) != std::string::npos;
+        reply_err("size_mismatch", said ? why : std::string(basalt::core::kNativeKvSizeMismatch) + ": " + why);
+    };
+    uint64_t file_bytes = 0;
+    const int fd = basalt::platform::file_size(path, file_bytes) ? basalt::platform::open_fd_utf8(path) : -1;
+    if (fd < 0) { reply_err("engine_error", "cannot read the session image"); return; }
+    struct Close {
+        int fd;
+        ~Close() { basalt::platform::close_fd(fd); }
+    } close{fd};
+    basalt::core::NativeKvReader in(
+        [fd](uint64_t at, void* dst, uint64_t n) {
+            if (!basalt::platform::pread_all(fd, dst, n, at)) return false;
+            basalt::platform::advise_dontneed(fd, at, n);
+            return true;
+        },
+        file_bytes);
+    std::string e;
+    if (!in.open(native_identity(s.n_ctx), e)) { mismatch(e); return; }
+    const basalt::model::ModelSession& own = *sessions_[(size_t) s.slot];
+    const bool pieces = own.streams_cells();
+    basalt::core::SavedConversation saved;
+    if (!in.ids.empty()) {
+        size_t running_want = own.running_bytes();
+        basalt::core::RunningState rs;
+        if (sessions_[(size_t) s.slot]->running_state((int64_t) in.ids.size(), false, rs).ok()) running_want = rs.bytes();
+        if (in.running_bytes() != running_want) { mismatch("running-state length"); return; }
+        if (!native_admit(running_want + (pieces ? basalt::core::kNativeKvPiece : in.cell_bytes()), pieces, e)) {
+            reply_err("ram_short", e);
+            return;
+        }
+        saved.live.ids = std::move(in.ids);
+        saved.live.state_a.resize(running_want);
+        saved.kv = std::move(in.shapes);
+        bool read = in.read_running(saved.live.state_a.data());
+        if (read && !pieces) {
+            for (size_t i = 0; i < saved.kv.size(); ++i) {
+                basalt::core::ConversationKv& k = saved.kv[i];
+                basalt::core::ConversationBuffer* const to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (int b = 0; b < 5; ++b) to[b]->resize_for_overwrite((size_t) in.bytes(i, b));
+            }
+            read = in.read([&](size_t i, int b, uint64_t at, const uint8_t* p, uint64_t n) {
+                basalt::core::ConversationKv& k = saved.kv[i];
+                basalt::core::ConversationBuffer* const to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                return to[b]->visit((size_t) at, (size_t) n, [&](uint8_t* dst, size_t m, size_t from) {
+                    std::memcpy(dst, p + (from - at), m);
+                    return true;
+                });
+            }, e);
+        }
+        if (!read) { reply_err("engine_error", "cannot read the session image"); return; }
+    }
+    native_claim_slot(s.slot);
+    bool refused = false;
+    if (!native_restore(s, saved, e, pieces ? &in : nullptr, &refused)) {
+        if (refused || in.failed) reply_err("engine_error", e);
+        else mismatch(e);
+        return;
+    }
+    basalt::log::info("basalt serve", "slot %d's native session of %zu tokens loaded from a file (%.0f MiB%s) in %.0f ms", s.slot,
+                      s.ids.size(), (double) file_bytes / 1048576.0, pieces ? ", in pieces" : "",
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    std::printf("NSESSION OK LOAD %s\n", id.c_str());
+    std::fflush(stdout);
+}
+
 void SessionRuntime::native_command(const std::string& cmd) {
     if (cmd.rfind("GEOMETRY", 0) == 0) {
         const auto geom = session().native_geom();
@@ -306,63 +475,15 @@ void SessionRuntime::native_command(const std::string& cmd) {
         return;
     }
     if (op == "SAVE") {
-        std::string path;
-        in >> path;
+        const std::string path = rest_of(in);
         if (path.empty()) { reply_err("bad_request", "NSESSION SAVE <id> <path>"); return; }
-        if (!s.has_state()) {
-            reply_err("state_not_held", "a chat took the session's cells and RAM kept no copy; its next reply reads its tokens again");
-            return;
-        }
-        basalt::core::SavedConversation image;
-        if (!s.image && !native_capture(s, image, e)) { reply_err("engine_error", e); return; }
-        const auto packed = basalt::core::native_kv_pack(
-            basalt::core::native_kv_from_saved(s.image ? *s.image : image, native_identity(s.n_ctx)));
-        if (!native_write_file(path, packed, e)) { reply_err("engine_error", e); return; }
-        std::printf("NSESSION OK SAVE %s bytes=%zu\n", id.c_str(), packed.size());
-        std::fflush(stdout);
+        native_save(id, s, path);
         return;
     }
     if (op == "LOAD") {
-        std::string path;
-        in >> path;
+        const std::string path = rest_of(in);
         if (path.empty()) { reply_err("bad_request", "NSESSION LOAD <id> <path>"); return; }
-        uint64_t file_bytes = 0;
-        basalt::platform::file_size(path, file_bytes);
-        if (!capture_admit(2 * file_bytes, guard_park_floor())) {   // the file's bytes and the state unpacked from them
-            reply_err("engine_error", "RAM is short for the session image");
-            return;
-        }
-        std::vector<uint8_t> bytes;
-        if (!native_read_file(path, bytes, e)) { reply_err("size_mismatch", e); return; }
-        basalt::core::NativeKvImage peek;
-        std::string ignore;
-        const auto ident = native_identity(s.n_ctx);
-        if (!basalt::core::native_kv_unpack(bytes.data(), bytes.size(), ident, 0, peek, ignore)) {
-            reply_err("size_mismatch", ignore.empty() ? std::string(basalt::core::kNativeKvSizeMismatch) : ignore);
-            return;
-        }
-        std::vector<uint8_t>().swap(bytes);
-        if (!peek.ids.empty()) {
-            basalt::model::ModelSession& cells = *sessions_[(size_t) s.slot];
-            size_t running_want = cells.running_bytes();
-            basalt::core::RunningState rs;
-            if (cells.running_state((int64_t) peek.ids.size(), false, rs).ok()) running_want = rs.bytes();
-            if (peek.running.size() != running_want) {
-                reply_err("size_mismatch", std::string(basalt::core::kNativeKvSizeMismatch) + ": running-state length");
-                return;
-            }
-        }
-        basalt::core::SavedConversation saved;
-        basalt::core::native_kv_to_saved(std::move(peek), saved);
-        native_claim_slot(s.slot);
-        if (!native_restore(s, saved, e)) {
-            if (e.find(basalt::core::kNativeKvSizeMismatch) == std::string::npos)
-                e = std::string(basalt::core::kNativeKvSizeMismatch) + ": " + e;
-            reply_err("size_mismatch", e);
-            return;
-        }
-        std::printf("NSESSION OK LOAD %s\n", id.c_str());
-        std::fflush(stdout);
+        native_load(id, s, path);
         return;
     }
     if (op == "INFER") {
