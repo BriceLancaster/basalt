@@ -6,6 +6,9 @@ import os
 import re
 import shutil
 import tempfile
+import time
+from errno import ENOSPC
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from serve.engine.errors import ClientGone, EngineDied, EngineError, NativeRefused
@@ -16,13 +19,17 @@ WINDOW_EXCEEDED = "WINDOW_EXCEEDED"
 SIZE_MISMATCH = "size mismatch"
 NATIVE_STATE_MAX = 32 << 30                     # one session image, exported or imported
 COPY_BYTES = 1 << 20
+DISK_ROOM = 256 << 20                           # left free beside an image
+TEMP_PREFIX = "basalt-ns-"
+TEMP_MAX_AGE_S = 3600.0                         # an unfinished image this old is one that a stopped server left
+STATE_NAME = re.compile(r"(?!basalt-ns-)[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}")
 OWNER = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 # The status of each `error.code`. `state_not_held` is no 404 or 503: the session is there, and its next reply brings the
 # state back.
 STATUS = {"invalid_request": 400, "bad_request": 400, "window_exceeded": 400, "model_not_found": 404,
           "session_not_found": 404, "session_exists": 409, "size_mismatch": 409, "state_too_large": 413,
           "no_free_slot": 429, "state_not_held": 500, "engine_error": 500, "not_supported": 501,
-          "engine_unavailable": 503}
+          "engine_unavailable": 503, "ram_short": 507, "disk_short": 507}
 
 
 class NativeError(Exception):
@@ -38,16 +45,41 @@ def check_state_size(size: int) -> None:
                                              "an export or import may hold")
 
 
+def state_dir() -> Path:
+    """The folder of the session images: in the model cache folder, which is on a disk where the system's temporary folder may
+    be RAM. The temporary folder stands in when that one cannot be made."""
+    from serve.engine.modelfile import cache_root
+    folder = cache_root() / "native-sessions"
+    try:
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return Path(tempfile.gettempdir())
+    return folder
+
+
 @contextlib.contextmanager
 def state_file():
-    """The path of an empty file for one session image, removed at the end."""
-    fd, path = tempfile.mkstemp(prefix="basalt-ns-")
+    """The path of an empty file for one session image, removed at the end where it still is."""
+    folder = state_dir()
+    for old in folder.glob(TEMP_PREFIX + "*"):
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > TEMP_MAX_AGE_S:
+                old.unlink()
+    fd, path = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=folder)
     os.close(fd)
     try:
         yield path
     finally:
         with contextlib.suppress(OSError):
             os.remove(path)
+
+
+def named_state(req: dict) -> Path:
+    """The file in state_dir() that a request names."""
+    name = req.get("file")
+    if not isinstance(name, str) or not STATE_NAME.fullmatch(name):
+        raise NativeError("invalid_request", "file: a name of letters, digits, '.', '_' or '-', with no folder")
+    return state_dir() / name
 
 
 class NativeRoutes:
@@ -103,7 +135,7 @@ class NativeRoutes:
             if path == "/v1/native/geometry":
                 q = parse_qs(urlsplit(self.path).query)
                 model = (q.get("model") or [None])[0]
-                return self._json(200, self._native_engine(model).native_geometry(model))
+                return self._json(200, {**self._native_engine(model).native_geometry(model), "state_dir": str(state_dir())})
             if path == "/v1/native/sessions":
                 return self._json(200, {"sessions": self._native_engine().native_list()})
             parts = path.split("/")
@@ -129,6 +161,8 @@ class NativeRoutes:
                     created = engine.native_create(model, n_ctx, owner)
                 return self._json(200, created)
             parts = path.split("/")
+            if len(parts) == 6 and parts[3] == "sessions" and parts[5] in ("save", "load"):
+                return self._json(200, (self._native_save_file if parts[5] == "save" else self._native_load_file)(parts[4], req))
             if len(parts) == 6 and parts[3] == "sessions" and parts[5] == "infer":
                 return self._json(200, self._native_infer(parts[4], req))
             self._json(404, {"error": {"message": "not found"}})
@@ -158,6 +192,32 @@ class NativeRoutes:
                 self.end_headers()
                 shutil.copyfileobj(f, self.wfile, COPY_BYTES)
 
+    def _native_save_file(self, sid: str, req: dict) -> dict:
+        """A session's image into the file the request names, which holds the whole new image or what it held before."""
+        name = named_state(req)
+        try:
+            with state_file() as path:
+                with self._native_turn() as engine:
+                    engine.native_save(sid, path)
+                size = os.path.getsize(path)
+                check_state_size(size)
+                os.replace(path, name)
+        except OSError as e:
+            raise NativeError("disk_short" if e.errno == ENOSPC else "engine_error", str(e)) from None
+        return {"file": name.name, "bytes": size}
+
+    def _native_load_file(self, sid: str, req: dict) -> dict:
+        """The image in the file the request names into a session; the file stays."""
+        name = named_state(req)
+        try:
+            size = name.stat().st_size
+        except OSError:
+            raise NativeError("invalid_request", f"file: no {name.name} in {name.parent}") from None
+        check_state_size(size)
+        with self._native_turn() as engine:
+            engine.native_load(sid, str(name))
+        return {"file": name.name, "bytes": size}
+
     def _native_put_state(self, path: str):
         sid = path.split("/")[4]
         try:
@@ -184,9 +244,13 @@ class NativeRoutes:
             raise BadBody(400, "invalid Content-Length") from None
         if length < 0:
             raise BadBody(400, "invalid Content-Length")
-        if length > NATIVE_STATE_MAX:
+        free = shutil.disk_usage(os.path.dirname(path)).free
+        if length > NATIVE_STATE_MAX or length + DISK_ROOM > free:
             self._drain_body()
         check_state_size(length)
+        if length + DISK_ROOM > free:
+            raise NativeError("disk_short", f"the disk is short for the session image: it takes {length} bytes, and {free} "
+                                            "are free")
         with open(path, "wb") as f:
             while length > 0:
                 piece = self._read(min(length, COPY_BYTES))
@@ -244,6 +308,8 @@ class NativeRoutes:
             code = e.code
         elif isinstance(e, EngineDied):
             code = "engine_unavailable"
+        elif isinstance(e, OSError) and e.errno == ENOSPC:
+            code = "disk_short"
         else:
             code = "window_exceeded" if isinstance(e, ContextOverflow) else "engine_error"
         if code == "engine_error" and (WINDOW_EXCEEDED in msg or "context_overflow" in msg or "exceed" in msg.lower()):
