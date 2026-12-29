@@ -464,6 +464,22 @@ void test_a_save_takes_no_whole_copy_where_the_cells_are_read_in_place() {
     CHECK(image[0] == image[1]);
 }
 
+void test_a_reply_needs_no_ram_for_a_copy_of_the_session() {
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    g.rt->guard_floor = 1ull << 60;
+    const int before = g.pool.copies;
+    g.pool.fail_decode = true;
+    g.native(kSecond);
+    g.pool.fail_decode = false;
+    CHECK(g.ids("a") == first && !g.rt->native_.holds(0));
+    g.native(kSecond);
+    CHECK(g.pool.copies == before);
+    CHECK(g.ids("a") == undisturbed());
+}
+
 void test_a_save_that_cannot_be_written_leaves_the_session_as_it_was() {
     Engine g(1);
     g.native("CREATE a 2048");
@@ -516,6 +532,7 @@ void all_tests() {
     test_a_failed_reply_leaves_the_session_as_it_was(true);
     test_each_slot_keeps_its_own_session();
     test_a_short_pool_takes_an_idle_session();
+    test_a_reply_needs_no_ram_for_a_copy_of_the_session();
     test_a_save_that_cannot_be_written_leaves_the_session_as_it_was();
     test_a_load_that_fails_can_be_tried_again();
 }
