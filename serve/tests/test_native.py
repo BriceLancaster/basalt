@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from serve import handler_native
+from serve.engine import modelfile
 from serve.engine.errors import NativeRefused
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
@@ -32,6 +33,12 @@ class NativeApi(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        patch = mock.patch.object(modelfile, "cache_root", lambda: Path(home.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.folder = Path(home.name) / "native-sessions"
 
     def call(self, method, path, body=None, content_type="application/json"):
         data = None if body is None else (body if isinstance(body, (bytes, bytearray)) else json.dumps(body).encode())
@@ -176,13 +183,63 @@ class NativeApi(unittest.TestCase):
     def test_no_image_is_left_on_disk(self):
         sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
         path = f"/v1/native/sessions/{sid}/state"
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "tempdir", tmp):
-            blob = self.call("GET", path)[2]
-            self.call("PUT", path, blob)
-            self.call("PUT", path, b"XXXX")
-            self.call("GET", "/v1/native/sessions/gone/state")
-            self.httpd.shutdown()
-            self.assertEqual(os.listdir(tmp), [])
+        blob = self.call("GET", path)[2]
+        self.call("PUT", path, blob)
+        self.call("PUT", path, b"XXXX")
+        self.call("GET", "/v1/native/sessions/gone/state")
+        self.call("POST", "/v1/native/sessions/gone/save", {"file": "a.kv"})
+        self.httpd.shutdown()
+        self.assertEqual(os.listdir(self.folder), [])
+
+    def test_a_stopped_servers_unfinished_image_leaves(self):
+        self.folder.mkdir()
+        left, fresh, named = (self.folder / n for n in ("basalt-ns-left", "basalt-ns-fresh", "a.kv"))
+        for f in (left, fresh, named):
+            f.write_bytes(b"x")
+        for f in (left, named):
+            os.utime(f, (1, 1))
+        with handler_native.state_file():
+            pass
+        self.assertEqual(sorted(os.listdir(self.folder)), ["a.kv", "basalt-ns-fresh"])
+
+    def test_an_image_stays_in_the_file_a_save_names(self):
+        self.assertEqual(json.loads(self.call("GET", "/v1/native/geometry?model=mock")[2])["state_dir"], str(self.folder))
+        one, two = (json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"] for _ in range(2))
+        self.call("POST", f"/v1/native/sessions/{one}/infer", {"prompt": "ask", "max_tokens": 4})
+        file = {"file": "a1.0f.kvimg"}
+        status, _, raw = self.call("POST", f"/v1/native/sessions/{one}/save", file)
+        blob = (self.folder / "a1.0f.kvimg").read_bytes()
+        self.assertEqual((status, json.loads(raw)), (200, {**file, "bytes": len(blob)}))
+        self.assertEqual(self.call("GET", f"/v1/native/sessions/{one}/state")[2], blob)
+        self.assertEqual(self.call("POST", f"/v1/native/sessions/{two}/load", file)[0], 200)
+        held = self.engine.native_sessions
+        self.assertEqual(held[two]["ids"], held[one]["ids"])
+        self.assertEqual(os.listdir(self.folder), ["a1.0f.kvimg"])     # a load leaves it, for another try
+        # a save that fails leaves the file as it was
+        refusal = NativeRefused("the disk is short for the session image", "disk_short")
+        with mock.patch.object(self.engine, "native_save", side_effect=refusal):
+            status, _, raw = self.call("POST", f"/v1/native/sessions/{one}/save", file)
+        self.assertEqual((status, json.loads(raw)["error"]["code"]), (507, "disk_short"))
+        self.assertEqual((self.folder / "a1.0f.kvimg").read_bytes(), blob)
+
+    def test_a_file_is_a_name_in_the_folder(self):
+        sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
+        for name in ("../a", "/tmp/a", "a/b", "a\\b", ".a", "", "basalt-ns-x", "a\n", "x" * 201, None, 7):
+            for op in ("save", "load"):
+                status, _, raw = self.call("POST", f"/v1/native/sessions/{sid}/{op}", {"file": name})
+                self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "invalid_request"), (op, name))
+        status, _, raw = self.call("POST", f"/v1/native/sessions/{sid}/load", {"file": "missing.kv"})
+        self.assertEqual((status, json.loads(raw)["error"]["code"]), (400, "invalid_request"))
+
+    def test_an_import_larger_than_the_free_disk_is_refused(self):
+        sid = json.loads(self.call("POST", "/v1/native/sessions", {"n_ctx": 256})[2])["session_id"]
+        path = f"/v1/native/sessions/{sid}/state"
+        blob = self.call("GET", path)[2]
+        with mock.patch.object(handler_native.shutil, "disk_usage",
+                               lambda _: SimpleNamespace(free=handler_native.DISK_ROOM + len(blob) - 1)):
+            status, _, raw = self.call("PUT", path, blob, content_type="application/octet-stream")
+        self.assertEqual((status, json.loads(raw)["error"]["code"]), (507, "disk_short"))
+        self.assertEqual(self.call("PUT", path, blob, content_type="application/octet-stream")[0], 204)
 
 
 class NativeLines(unittest.TestCase):

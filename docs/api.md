@@ -51,11 +51,17 @@ check that both pages still render.
 - An image belongs to the model it was exported from, named by the SHA-256 of each section that the `.basalt` file's
   table records: it imports after the file was moved, renamed or split, and not into another model. The KV format, the
   `n_ctx` and the image's format version must match too.
+- `POST .../save` and `.../load` with `{"file": "NAME"}` do the same with a file in the geometry's `state_dir`, a folder in the
+  model cache folder: a client on the same machine keeps its images there, and nothing is copied over HTTP. A save replaces
+  the file once the new image is whole; a load leaves it. Removing the files is the client's work.
+- Where the model's cells can be read in place (Flash-Next and Qwen4-35B-A3B on one card), a save and a load keep 16 MiB of
+  them in RAM at a time. Another model's are copied to RAM once.
 - `GET /v1/native/sessions` lists the sessions the engine holds, each with its `n_ctx`, its `tokens` and its `owner`:
   the label its `POST` gave, 1 to 64 letters, digits, `.`, `_`, `:` or `-`, or null.
 - A native error has an `error.code`: `invalid_request` and `window_exceeded` (400, the message includes
   `WINDOW_EXCEEDED`), `session_not_found` and `model_not_found` (404), `size_mismatch` for a refused import (409),
-  `state_too_large` for an image past the limit (413),
+  `state_too_large` for an image past the limit (413), `ram_short` and `disk_short` when a save or a load does not fit (507;
+  the session and the image stay as they were),
   `no_free_slot` (429), `state_not_held` and `engine_error` (500), `engine_unavailable` (503).
 - Creating, continuing, exporting and importing a session wait in line with the chats, until the engine runs nothing
   else; a client that leaves while it waits gives up its place.
