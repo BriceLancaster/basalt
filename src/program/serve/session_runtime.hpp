@@ -171,7 +171,12 @@ public:
     void native_leave_cells(int slot);
     bool native_give_room(int keep);
     bool native_capture(const NativeSession& s, basalt::core::SavedConversation& image, std::string& e);
-    bool native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e);
+    bool native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e,
+                        basalt::core::ConversationKvRead* cells = nullptr, bool* refused = nullptr);
+    size_t native_copy_bytes(const NativeSession& s) const;
+    bool native_admit(uint64_t need, bool pieces, std::string& e);
+    void native_save(const std::string& id, const NativeSession& s, const std::string& path);
+    void native_load(const std::string& id, NativeSession& s, const std::string& path);
     Flow native_request(const NativeSession& s, std::vector<int32_t>& tokens);
     void native_infer(NativeSession& s, int64_t max_new, const std::string& rest);
     bool reserve_checkpoints();
