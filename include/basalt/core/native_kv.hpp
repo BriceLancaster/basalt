@@ -2,9 +2,11 @@
 //
 // CPU-only write and read of a native session: magic, identity, tokens, running-state bytes and K/V cells (including a
 // draft layer), each a piece at a time, so that neither way holds a whole image in RAM. A truncated or mismatched image
-// is refused with "size mismatch" before any of its cells is read.
+// is refused with "size mismatch" before any of its cells is read. After each part come the hashes of its pieces, and at
+// the end the hash of all that is neither running state nor cells: a damaged piece is refused before it is handed on.
 #pragma once
 
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/core/model_file.hpp"
 
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,9 +23,25 @@
 namespace basalt::core {
 
 inline constexpr char kNativeKvMagic[8] = {'B', 'S', 'L', 'T', 'K', 'V', '0', '1'};
-inline constexpr uint32_t kNativeKvVersion = 2;
+inline constexpr uint32_t kNativeKvVersion = 3;
 inline constexpr const char* kNativeKvSizeMismatch = "size mismatch";
 inline constexpr size_t kNativeKvPiece = size_t(16) << 20;   ///< the most cell bytes in RAM at one time
+
+inline uint64_t native_kv_pieces(uint64_t bytes) { return (bytes + kNativeKvPiece - 1) / kNativeKvPiece; }
+
+/// The hash of a piece: that of its blocks' hashes, which several threads take at once. One thread is slower than a fast
+/// drive.
+inline uint64_t native_kv_piece_hash(const uint8_t* p, size_t n) {
+    constexpr size_t kBlock = kNativeKvPiece / 4;
+    std::array<std::future<uint64_t>, 3> others;
+    size_t blocks = 0;
+    for (; n > kBlock; p += kBlock, n -= kBlock)
+        others[blocks++] = std::async([p] { return conversation_store_hash(p, kBlock, 0); });
+    std::array<uint64_t, 4> hashes{};
+    hashes[blocks] = conversation_store_hash(p, n, 0);
+    for (size_t i = 0; i < blocks; ++i) hashes[i] = others[i].get();
+    return conversation_store_hash(hashes.data(), (blocks + 1) * sizeof hashes[0], 0);
+}
 
 struct NativeKvIdentity {
     std::string pack_id;     ///< names the pack by its contents, wherever its files are
@@ -50,14 +69,14 @@ inline void native_kv_put_str(std::vector<uint8_t>& out, const std::string& s) {
 /// first live part) and the cells. False when a read of `src` or a `put` failed.
 template <class Put>
 bool native_kv_write(const NativeKvIdentity& id, const ConversationSource& src, Put put) {
-    std::vector<uint8_t> small, piece;
+    std::vector<uint8_t> head, piece;   // `head` is all but the running state and the cells; `sent` bytes of it are put
+    size_t sent = 0;
     const auto flush = [&] {
-        const bool ok = put((const uint8_t*) small.data(), small.size());
-        small.clear();
-        return ok;
+        const size_t from = std::exchange(sent, head.size());
+        return put((const uint8_t*) head.data() + from, head.size() - from);
     };
     const auto part = [&](const ConversationBytes& b) {
-        native_kv_put_u64(small, b.size);
+        native_kv_put_u64(head, b.size);
         if (!flush()) return false;
         for (uint64_t at = 0; at < b.size;) {
             const uint64_t n = std::min<uint64_t>(b.size - at, kNativeKvPiece);
@@ -68,49 +87,54 @@ bool native_kv_write(const NativeKvIdentity& id, const ConversationSource& src, 
                 p = piece.data();
             }
             if (!put(p, (size_t) n)) return false;
+            native_kv_put_u64(head, native_kv_piece_hash(p, (size_t) n));
             at += n;
         }
         return true;
     };
-    small.assign(kNativeKvMagic, kNativeKvMagic + sizeof kNativeKvMagic);
-    native_kv_put_u32(small, kNativeKvVersion);
-    native_kv_put_str(small, id.pack_id);
-    native_kv_put_str(small, id.kv_format);
-    for (const int64_t v : {id.n_ctx, id.layer_lo, id.layer_hi}) native_kv_put_u64(small, (uint64_t) v);
-    native_kv_put_u32(small, (uint32_t) src.ids->size());
-    if (!flush() || !put((const uint8_t*) src.ids->data(), src.ids->size() * sizeof(int32_t)) || !part(src.live[0])) return false;
-    native_kv_put_u32(small, (uint32_t) src.kv.size());
+    head.assign(kNativeKvMagic, kNativeKvMagic + sizeof kNativeKvMagic);
+    native_kv_put_u32(head, kNativeKvVersion);
+    native_kv_put_str(head, id.pack_id);
+    native_kv_put_str(head, id.kv_format);
+    for (const int64_t v : {id.n_ctx, id.layer_lo, id.layer_hi}) native_kv_put_u64(head, (uint64_t) v);
+    native_kv_put_u32(head, (uint32_t) src.ids->size());
+    const uint8_t* const ids = (const uint8_t*) src.ids->data();
+    head.insert(head.end(), ids, ids + src.ids->size() * sizeof(int32_t));
+    if (!part(src.live[0])) return false;
+    native_kv_put_u32(head, (uint32_t) src.kv.size());
     for (const ConversationKvSource& layer : src.kv) {
-        native_kv_put_u32(small, (uint32_t) layer.format);
+        native_kv_put_u32(head, (uint32_t) layer.format);
         for (const int64_t v : {layer.cells, layer.heads, layer.head_dim, layer.page_size, layer.pooled_rows, layer.idx_dim,
                                 layer.held_from})
-            native_kv_put_u64(small, (uint64_t) v);
+            native_kv_put_u64(head, (uint64_t) v);
         for (const ConversationBytes& b : layer.parts)
             if (!part(b)) return false;
     }
+    native_kv_put_u64(head, conversation_store_hash(head.data(), head.size(), 0));
     return flush();
 }
 
 /// The bytes native_kv_write puts for the same `id` and `src`; no cell is read.
 inline uint64_t native_kv_bytes(const NativeKvIdentity& id, const ConversationSource& src) {
+    const auto part = [](const ConversationBytes& b) { return 8 + b.size + 8 * native_kv_pieces(b.size); };
     uint64_t n = sizeof kNativeKvMagic + 3 * 4 + id.pack_id.size() + id.kv_format.size() + 3 * 8 + 4 +
-                 src.ids->size() * sizeof(int32_t) + 8 + src.live[0].size + 4;
+                 src.ids->size() * sizeof(int32_t) + part(src.live[0]) + 4 + 8;
     for (const ConversationKvSource& layer : src.kv) {
         n += 4 + 7 * 8;
-        for (const ConversationBytes& b : layer.parts) n += 8 + b.size;
+        for (const ConversationBytes& b : layer.parts) n += part(b);
     }
     return n;
 }
 
 /// An image read where it is, from a file of `size` bytes: open() takes everything but the running state and the cells and
-/// checks that the file holds those whole; they follow a piece at a time.
+/// checks that the file holds those whole; they follow a piece at a time, each checked against its hash.
 class NativeKvReader final : public ConversationKvRead {
 public:
     using ReadAt = std::function<bool(uint64_t offset, void* dst, uint64_t n)>;
 
     NativeKvReader(ReadAt read, uint64_t size) : read_(std::move(read)), size_(size) {}
 
-    /// On any magic, version, identity, format, carve or truncation error `err` contains `size mismatch` and the image is
+    /// On any magic, version, identity, format, carve, truncation or checksum error `err` contains `size mismatch` and the image is
     /// not usable.
     bool open(const NativeKvIdentity& expect, std::string& err) {
         const auto fail = [&](const char* why) {
@@ -147,13 +171,23 @@ public:
             for (Span& p : parts_[i])
                 if (!skip(p)) return fail("truncated");
         }
+        const uint64_t want = conversation_store_hash(head_.data(), head_.size(), 0);
+        uint64_t got_hash = 0;
+        if (!number(got_hash)) return fail("truncated");
         if (at_ != size_) return fail("trailing bytes");
+        if (got_hash != want) return fail("checksum");
+        head_ = {};
         err.clear();
         return true;
     }
 
     uint64_t running_bytes() const { return running_.size; }
-    bool read_running(uint8_t* dst) const { return read_(running_.at, dst, running_.size); }
+    /// False with `err` when the file cannot be read, or its bytes are not those written (then `size mismatch`).
+    bool read_running(uint8_t* dst, std::string& err) {
+        for (uint64_t at = 0; at < running_.size; at += kNativeKvPiece)
+            if (!piece(running_, at, dst + at, err)) return false;
+        return true;
+    }
 
     size_t layers() const override { return parts_.size(); }
     uint64_t bytes(size_t layer, int part) const override { return parts_[layer][(size_t) part].size; }
@@ -164,19 +198,15 @@ public:
         return n;
     }
     bool read(const ConversationKvSink& sink, std::string& error) override {
-        std::vector<uint8_t> piece;
+        std::vector<uint8_t> buf;
         for (size_t i = 0; i < parts_.size(); ++i)
             for (int b = 0; b < 5; ++b) {
                 const Span& p = parts_[i][(size_t) b];
                 for (uint64_t at = 0; at < p.size;) {
                     const uint64_t n = std::min<uint64_t>(p.size - at, kNativeKvPiece);
-                    if (piece.size() < n) piece.resize((size_t) n);
-                    if (!read_(p.at + at, piece.data(), n)) {
-                        failed = true;
-                        error = "cannot read the session image";
-                        return false;
-                    }
-                    if (!sink(i, b, at, piece.data(), n)) {
+                    if (buf.size() < n) buf.resize((size_t) n);
+                    if (!piece(p, at, buf.data(), error)) return false;
+                    if (!sink(i, b, at, buf.data(), n)) {
                         failed = true;
                         error = "copying the session image's cells failed";
                         return false;
@@ -189,16 +219,20 @@ public:
 
     std::vector<int32_t> ids;
     std::vector<ConversationKv> shapes;   ///< the layers with empty buffers
-    bool failed = false;                  ///< read() stopped at the file or at a copy: no fault of the image's
+    bool failed = false;                  ///< a read stopped at the file or at a copy: no fault of the image's
 
 private:
-    struct Span { uint64_t at = 0, size = 0; };
+    struct Span {
+        uint64_t at = 0, size = 0;
+        std::vector<uint64_t> hashes;   ///< of its pieces
+    };
     static constexpr uint64_t kLayerHead = 4 + 7 * 8 + 5 * 8;   // a layer with no cells
     static constexpr uint32_t kTextMax = 4096;
 
     bool take(void* dst, uint64_t n) {
         if (n > size_ - at_ || (n > 0 && !read_(at_, dst, n))) return false;
         at_ += n;
+        head_.insert(head_.end(), (const uint8_t*) dst, (const uint8_t*) dst + n);
         return true;
     }
     template <class T>
@@ -216,15 +250,33 @@ private:
         s.resize(n);
         return take(s.data(), n);
     }
-    bool skip(Span& p) {   // a size and as many bytes, left for later
+    bool skip(Span& p) {   // a size, as many bytes, left for later, and their hashes
         if (!number(p.size) || p.size > size_ - at_) return false;
         p.at = at_;
         at_ += p.size;
+        const uint64_t n = native_kv_pieces(p.size);
+        if (n * 8 > size_ - at_) return false;
+        p.hashes.resize((size_t) n);
+        for (uint64_t& h : p.hashes)
+            if (!number(h)) return false;
         return true;
+    }
+    /// The piece of `p` at `at` into `dst`, checked.
+    bool piece(const Span& p, uint64_t at, uint8_t* dst, std::string& err) {
+        const uint64_t n = std::min<uint64_t>(p.size - at, kNativeKvPiece);
+        if (!read_(p.at + at, dst, n)) {
+            failed = true;
+            err = "cannot read the session image";
+            return false;
+        }
+        if (native_kv_piece_hash(dst, (size_t) n) == p.hashes[(size_t) (at / kNativeKvPiece)]) return true;
+        err = std::string(kNativeKvSizeMismatch) + ": checksum";
+        return false;
     }
 
     ReadAt read_;
     uint64_t size_ = 0, at_ = 0;
+    std::vector<uint8_t> head_;   // what open() has read, for its hash
     Span running_;
     std::vector<std::array<Span, 5>> parts_;
 };

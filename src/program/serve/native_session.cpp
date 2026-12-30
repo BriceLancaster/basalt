@@ -395,7 +395,7 @@ void SessionRuntime::native_load(const std::string& id, NativeSession& s, const 
         saved.live.ids = std::move(in.ids);
         saved.live.state_a.resize(running_want);
         saved.kv = std::move(in.shapes);
-        bool read = in.read_running(saved.live.state_a.data());
+        bool read = in.read_running(saved.live.state_a.data(), e);
         if (read && !pieces) {
             for (size_t i = 0; i < saved.kv.size(); ++i) {
                 basalt::core::ConversationKv& k = saved.kv[i];
@@ -411,7 +411,11 @@ void SessionRuntime::native_load(const std::string& id, NativeSession& s, const 
                 });
             }, e);
         }
-        if (!read) { reply_err("engine_error", "cannot read the session image"); return; }
+        if (!read) {
+            if (in.failed) reply_err("engine_error", e);
+            else mismatch(e);
+            return;
+        }
     }
     native_claim_slot(s.slot);
     bool refused = false;

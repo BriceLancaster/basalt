@@ -1,4 +1,4 @@
-// tests/core/native_kv_test.cpp - BSLTKV01 pack, unpack, and size-mismatch rejection (CPU only).
+// tests/core/native_kv_test.cpp - BSLTKV01 pack, unpack, and the refusal of a wrong or damaged image (CPU only).
 #include "basalt/core/native_kv.hpp"
 
 #include <algorithm>
@@ -88,7 +88,7 @@ int main() {
     check(got.open(sample.id, err) && err.empty(), "it opens");
     check(got.ids == sample.ids, "token ids survive the round trip");
     std::vector<uint8_t> running((size_t) got.running_bytes());
-    check(got.read_running(running.data()) && running == sample.running, "running-state bytes survive the round trip");
+    check(got.read_running(running.data(), err) && running == sample.running, "running-state bytes survive the round trip");
     check(got.shapes.size() == 2 && got.shapes[0].held_from == -1 && got.shapes[1].held_from == 0 && got.shapes[0].head_dim == 256,
           "the layers' shapes survive, the draft layer after the main cells");
     std::vector<uint8_t> k((size_t) got.bytes(0, 0)), dk((size_t) got.bytes(1, 0));
@@ -120,6 +120,8 @@ int main() {
     reject(bad, sample.id, "wrong version is a size mismatch");
     bad[8] = 1;
     reject(bad, sample.id, "a version 1 image, which does not name its pack's contents, is refused");
+    bad[8] = 2;
+    reject(bad, sample.id, "a version 2 image, which has no checksums, is refused");
     auto other = sample.id;
     other.pack_id = "other|1";
     reject(packed, other, "pack identity mismatch is a size mismatch");
@@ -135,6 +137,27 @@ int main() {
     const auto put_bad = [&](const uint8_t* p, size_t n) { bad.insert(bad.end(), p, p + n); return true; };
     (void) basalt::core::native_kv_write(small, src, put_bad);
     reject(bad, small, "more tokens than the session's n_ctx are a size mismatch");
+
+    // a wrong bit in every byte around the large part, and in some of its own
+    size_t missed = 0, passed_on = 0;
+    std::string why;
+    bad = packed;
+    for (size_t at = 0; at < packed.size(); at += at > 512 && at + 512 < packed.size() ? 65521 : 1) {
+        bad[at] ^= 0x10;
+        NativeKvReader in = reader(bad);
+        std::vector<uint8_t> state;
+        const auto intact = [&](size_t layer, int part, uint64_t from, const uint8_t* p, uint64_t n) {
+            const std::vector<uint8_t>& was = part == 1 ? sample.v : layer == 0 ? sample.k : sample.dk;
+            passed_on += std::memcmp(p, was.data() + from, n) != 0;
+            return true;
+        };
+        const bool taken = in.open(sample.id, why) && (state.resize((size_t) in.running_bytes()), in.read_running(state.data(), why)) &&
+                           in.read(intact, why);
+        bad[at] ^= 0x10;
+        missed += taken || in.failed || why.find(basalt::core::kNativeKvSizeMismatch) == std::string::npos;
+    }
+    check(missed == 0, "one wrong bit anywhere is a size mismatch");
+    check(passed_on == 0, "a damaged piece is never handed on");
 
     basalt::core::Json meta;
     meta.type = basalt::core::Json::Type::Object;
