@@ -232,7 +232,7 @@ struct Engine {
             return true;
         }, e) && cells == image.ids);
         uint64_t state = 0;
-        CHECK(image.running_bytes() == sizeof state && image.read_running((uint8_t*) &state) && state == fresh.state);
+        CHECK(image.running_bytes() == sizeof state && image.read_running((uint8_t*) &state, e) && state == fresh.state);
         return image.ids;
     }
     static std::string contents(const std::string& path) {
@@ -567,6 +567,38 @@ void test_a_load_that_fails_can_be_tried_again() {
     CHECK(g.ids("a") == undisturbed());
 }
 
+void test_a_damaged_image_is_refused_wherever_the_damage_is() {
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_native_session_damaged.kv").string();
+    const auto write = [&](const std::string& raw) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(raw.data(), (std::streamsize) raw.size());
+    };
+    Engine g(1);
+    g.native("CREATE a 2048");
+    g.native(kFirst);
+    const auto first = g.ids("a");
+    g.native("SAVE a " + path);
+    const std::string image = Engine::contents(path);
+    CHECK(image.size() > 2 * first.size() * sizeof(int32_t));
+    g.native("DROP a");
+    g.native("CREATE a 2048");
+    for (size_t at = 0; at < image.size(); at += 13) {
+        std::string damaged = image;
+        damaged[at] = (char) (damaged[at] ^ 0x10);
+        write(damaged);
+        g.native("LOAD a " + path);
+        CHECK(g.ids("a").empty() && !g.rt->native_.holds(0));
+        CHECK(Engine::contents(path) == damaged);
+    }
+    g.native(kFirst);   // the session answers after a refusal, from its own tokens alone
+    CHECK(g.ids("a") == first);
+    write(image);
+    g.native("LOAD a " + path);
+    std::filesystem::remove(path);
+    CHECK(g.ids("a") == first);
+    g.native(kSecond);
+    CHECK(g.ids("a") == undisturbed());
+}
+
 void all_tests() {
     for (const int slots : {0, 1})
         for (const int tokens : {30, 300}) test_replies_are_the_same_after_a_chat(slots, tokens);
@@ -584,6 +616,7 @@ void all_tests() {
     test_a_reply_needs_no_ram_for_a_copy_of_the_session();
     test_a_save_that_cannot_be_written_leaves_the_session_as_it_was();
     test_a_load_that_fails_can_be_tried_again();
+    test_a_damaged_image_is_refused_wherever_the_damage_is();
 }
 
 }  // namespace

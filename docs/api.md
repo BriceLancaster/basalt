@@ -60,7 +60,7 @@ check that both pages still render.
   returned. The next `infer` reads them.
 - An image belongs to the model it was exported from, named by the SHA-256 of each section that the `.basalt` file's
   table records: it imports after the file was moved, renamed or split, and not into another model. The KV format, the
-  `n_ctx` and the image's format version must match too.
+  `n_ctx` and the image's format version must match too. Its bytes are checked against their checksums as they are read.
 - `POST .../save` and `.../load` with `{"file": "NAME"}` do the same with a file in the geometry's `state_dir`, a folder in the
   model cache folder: a client on the same machine keeps its images there, and nothing is copied over HTTP. A save replaces
   the file once the new image is whole; a load leaves it. Removing the files is the client's work.
