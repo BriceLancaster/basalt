@@ -1,6 +1,9 @@
 """A request's wait for its turn: the VRAM resize queue and the single-stream FIFO, with keep-alives."""
 from __future__ import annotations
 
+import contextlib
+
+from serve.engine.errors import ClientGone
 from serve.service_core import QUEUE_BEAT_S
 
 
@@ -59,3 +62,21 @@ class ServiceTurn:
             self._unqueue(wait_key)
             return False
         return True
+
+    @contextlib.contextmanager
+    def native_turn(self, cancel):
+        """The engine to one native session command, in line with the chats: a native session runs in the engine's own
+        sessions and answers on the lines a chat reads. ClientGone when cancelled while queued."""
+        if getattr(self.engine, "batch", 0):
+            with self.engine.native_turn(cancel):
+                yield
+            return
+        while not self.fifo.acquire(timeout=QUEUE_BEAT_S):
+            if cancel.is_set():
+                raise ClientGone
+        try:
+            if cancel.is_set():
+                raise ClientGone
+            yield
+        finally:
+            self.fifo.release()

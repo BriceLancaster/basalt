@@ -168,6 +168,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
     prompt_q = _run_field("prompt_q")
     trace_q = _run_field("trace_q")
     cache_q = _run_field("cache_q")
+    native_q = _run_field("native_q")
     slot_q = _run_field("slot_q")
     slot_ends = _run_field("slot_ends")
     batch_progress = _run_field("batch_progress")
@@ -200,6 +201,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
         self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
         self.cache_lock = threading.Lock()          # one CACHE CLEAR at a time, across a restart
+        self.native_lock = threading.Lock()         # one native session command at a time
 
         self._start(lazy=lazy)
 

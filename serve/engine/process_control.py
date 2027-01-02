@@ -1,6 +1,7 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
+import os
 import queue
 import subprocess
 import threading
@@ -8,10 +9,11 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import EngineDied, EngineSilent, NativeRefused, WakeBlocked
 from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import request_err
+from serve.util.text import Detokenizer, StopMatcher
 
 
 _WAKE = object()
@@ -417,6 +419,173 @@ class EngineControl:
                 out[k] = int(v) if v.isdigit() else v
             return out
 
+    def _native_reply(self, command: str, timeout: float = 300.0) -> str:
+        run = self._run
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        q = run.native_q
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        self._send(command, target=(run.proc, run.wlock))
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the engine did not answer the native session command")
+            try:
+                line = q.get(timeout=left)
+            except queue.Empty:
+                raise TimeoutError("the engine did not answer the native session command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            return line.strip()
+
+    def _native_command(self, command: str) -> str:
+        """The engine's answer to `command`; NativeRefused when it refused it."""
+        with self.native_lock:
+            line = self._native_reply(command)
+        if line.startswith(("NSESSION ERR", "ERR")):
+            raise NativeRefused.from_line(line)
+        return line
+
+    def native_geometry(self, model=None):
+        line = self._native_command("GEOMETRY")
+        out = {}
+        for word in line.split()[1:]:
+            k, _, v = word.partition("=")
+            out[k] = int(v) if v.isdigit() else v
+        return out
+
+    def native_create(self, model, n_ctx, owner=None):
+        sid = f"s{int(time.time() * 1000) % 100000000}{os.getpid() % 1000}"
+        line = self._native_command(f"NSESSION CREATE {sid} {int(n_ctx)} {owner or ''}".rstrip())
+        facts = {}
+        for word in line.split()[3:]:
+            k, _, v = word.partition("=")
+            facts[k] = int(v) if v.isdigit() else v
+        return {"session_id": sid, "n_ctx": int(facts.get("n_ctx") or n_ctx),
+                "kv_bytes": int(facts.get("kv_bytes") or 0),
+                "running_bytes": int(facts.get("running_bytes") or 0)}
+
+    def native_list(self) -> list[dict]:
+        out = []
+        for word in self._native_command("NSESSION LIST").split()[3:]:
+            f = dict(kv.partition("=")[::2] for kv in word.split(","))
+            out.append({"session_id": f["id"], "n_ctx": int(f["n_ctx"]), "tokens": int(f["tokens"]),
+                        "owner": f["owner"] or None})
+        return out
+
+    def native_drop(self, sid):
+        self._native_command(f"NSESSION DROP {sid}")
+
+    def native_save(self, sid, path: str):
+        """Writes the session's image to the file at `path`."""
+        self._native_command(f"NSESSION SAVE {sid} {path}")
+
+    def native_load(self, sid, path: str):
+        """Restores the session from the image in the file at `path`."""
+        self._native_command(f"NSESSION LOAD {sid} {path}")
+
+    def native_tokens(self, sid, ids: list[int]):
+        """The session holds `ids` from now on; its next reply reads them."""
+        self._native_command(f"NSESSION TOKENS {sid} " + " ".join(str(int(t)) for t in ids))
+
+    def native_infer(self, sid, ids: list[int], max_tokens: int, stop: str | None, sampling: dict, cancel, tok):
+        """Continues the session with `ids`: ("piece", text) as the reply is made, ("ping", None) while there is none, and
+        ("done", facts) last. Set `cancel`, or close the generator, to end the reply and leave the session as it was;
+        `facts["stopped"]` says so. `facts["tokens"]` is what a reply that stands added to the session."""
+        with self.native_lock:
+            yield from self._native_infer_run(f"NSESSION INFER {sid} {int(max_tokens)}{self.sampling_keys(sampling)} "
+                                              + " ".join(str(int(t)) for t in ids), sid, len(ids), stop, cancel, tok)
+
+    def _native_infer_run(self, cmd, sid, prompt_tokens, stop, cancel, tok):
+        run, born = self._run, self.gen
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        proc, wlock, lines, refusals = run.proc, run.wlock, run.lines, run.native_q
+        while not refusals.empty():                     # the late answer to a command that timed out
+            refusals.get_nowait()
+        try:
+            with wlock:
+                proc.stdin.write(cmd + "\n")
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            raise self._died() from None
+
+        def end_reply():
+            try:
+                with wlock:
+                    proc.stdin.write("STOP\n")
+                    proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                pass
+        detok, stops = Detokenizer(tok), StopMatcher([stop] if stop else [])
+        n, done, stop_sent, settled = 0, False, False, False
+        heard = beat = time.monotonic()
+        detach = _attach_wake(cancel, lines)
+        try:
+            while not done:
+                if time.monotonic() - beat >= self.NATIVE_BEAT_S:
+                    beat = time.monotonic()
+                    yield "ping", None
+                if cancel.is_set() and not stop_sent:
+                    end_reply()
+                    stop_sent = True
+                try:
+                    line = lines.get(timeout=0.2)
+                except queue.Empty:
+                    if not refusals.empty():            # refused before it ran: NSESSION ERR, and no DONE follows
+                        line = refusals.get_nowait()
+                    elif time.monotonic() - heard >= self.NATIVE_SILENCE_S:
+                        raise TimeoutError("the engine did not answer the native session command") from None
+                    else:
+                        continue
+                if line is _WAKE:
+                    continue
+                heard = time.monotonic()
+                if line is None:
+                    done = settled = True
+                    raise EngineDied("the engine ended")
+                if line.startswith("T "):
+                    n += 1
+                    piece = stops.push(detok.push(int(line[2:])))
+                    if stops.hit is not None and not stop_sent:
+                        piece += stops.hit
+                        end_reply()
+                        stop_sent = True
+                    if piece and not cancel.is_set():
+                        beat = heard
+                        yield "piece", piece
+                elif line.startswith("DONE"):
+                    done = True
+                elif line.startswith(("ERR", "NSESSION ERR")):
+                    done = settled = True
+                    raise NativeRefused.from_line(line)
+            facts = {"prompt_tokens": prompt_tokens, "completion_tokens": n}
+            if cancel.is_set():
+                settled = True
+                self._native_reply(f"NSESSION UNDO {sid}")
+                yield "done", {**facts, "stopped": True}
+                return
+            if rest := stops.flush():
+                yield "piece", rest
+            settled = True
+            kept = self._native_reply(f"NSESSION KEEP {sid}").split()
+            yield "done", {**facts, "stopped": False, "tokens": [int(t) for t in kept[4:]]}
+        finally:
+            detach()
+            if not settled:                             # left in the middle: the next request reads these lines
+                if not done:
+                    end_reply()
+                    self._drain_control("DONE", born=born)
+                if self.gen == born and self.alive():
+                    self._native_reply(f"NSESSION UNDO {sid}")
+
+    NATIVE_SILENCE_S = 300.0   # a native reply may go this long without a line
+    NATIVE_BEAT_S = 10.0       # its caller hears this often that it is still under way
     ENC_TIMEOUT_S = 300.0
 
     def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
@@ -451,12 +620,7 @@ class EngineControl:
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
         have_ctl = False
         if self.batch:
-            turn = self._take_control(threading.Event(), 1)
-            try:
-                while True:
-                    next(turn)
-            except StopIteration:
-                have_ctl = True
+            have_ctl = self._hold_control(threading.Event(), 1)
         try:
             self._send(command)
             deadline = time.monotonic() + timeout

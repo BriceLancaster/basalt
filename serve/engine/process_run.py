@@ -38,6 +38,7 @@ class EngineRun:
         self.cache_pending = False                     # a timed-out clear still owes one reply on this run
         self.cache_q: queue.Queue = queue.Queue()       # the CACHE CLEAR answers, never a reply line
         self.on_left = None                             # called with the engine's answers to LEFT
+        self.native_q: queue.Queue = queue.Queue()      # NSESSION / GEOMETRY answers, never a reply line
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
         self.batch_progress = 0.0                       # batch replies can advance while a slot or admission waits
 
@@ -130,6 +131,9 @@ class EngineRun:
                     # Publish EOF to every queue only after this run is marked ended.
                     self.silent_note = line.removeprefix("ERR engine_exit: ").strip() or "the engine is exiting"
                     break
+                if line.startswith("NSESSION ") or line.startswith("GEOMETRY "):
+                    self.native_q.put(line)
+                    continue
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True
@@ -173,6 +177,7 @@ class EngineRun:
             prompt_q.put(None)
             trace_q.put(None)
             cache_q.put(None)
+            self.native_q.put(None)
             for q in slot_q:
                 q.put(None)
             with slot_cv:

@@ -32,6 +32,7 @@ from serve.handler_chat import ChatRoutes, json_bytes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
+from serve.handler_native import NativeRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 from serve.image_ids import owner as image_owner
 
@@ -159,7 +160,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, NativeRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -486,6 +487,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 v = parse_qs(urlsplit(self.path).query).get("v", [""])[0]
                 cache = "max-age=31536000, immutable" if v and v == asset.hash else "no-cache"
                 return self._static(asset, types[ext], cache)
+            if path.startswith("/v1/native"):
+                if not self._authorized():
+                    return
+                return self._native_get(path)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
                 return self._json(200, openapi_spec(build["version"] if build else None))
@@ -781,6 +786,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     except ValueError as e:
                         self._json(409, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path.startswith("/v1/native"):
+                    return self._native_post(path, req)
                 if path == "/v1/cache/clear":                # empty the conversation cache's RAM and disk tiers
                     try:
                         self._json(200, router.clear_cache())
