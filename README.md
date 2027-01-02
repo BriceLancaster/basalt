@@ -7,6 +7,8 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 
 <p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
 
+**This is a fork** of [jesdga95/basalt](https://github.com/jesdga95/basalt): [what it changes and how fast it runs on a gaming PC](#changes-in-this-fork).
+
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
 Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
@@ -150,17 +152,51 @@ All models compared, with each one's context limit, flags and cards: [models](do
 
 ## Changes in this fork
 
-What this repository adds to [Basalt](https://github.com/jesdga95/basalt) 0.11.0. The release archives do not have it: clone this
-repository and [build from source](docs/building.md).
+This is a modified copy of [Basalt](https://github.com/jesdga95/basalt), the work of [@jesdga95](https://github.com/jesdga95) and
+its contributors. The changes aim at ordinary gaming PCs, where a large model does not fit in the graphics card and RAM and part of
+it has to be read from the SSD while it writes.
 
-- **Faster Mistral 5 Nano when RAM is short.** Experts that fit neither in VRAM nor in RAM are read straight from the SSD, several at
-  once, instead of through the memory-mapped pack ([how](docs/models/mistral5.md#memory)). It leaves less RAM free, and other
-  models still read as before.
-- **Native sessions.** `/v1/native/sessions` creates, continues, saves and restores a session over HTTP. A saved session belongs to
-  its model's contents: the model file can be moved or renamed, and another model refuses it ([API](docs/api.md)).
+It is built on the original's code of December 23, 2026, just after release 0.11.0, and does not have release 0.12.0 yet. The
+release archives do not have the changes below. To get them, build this repository ([building](docs/building.md)):
 
-Mistral 5 Nano before and after, on one RTX 5080 16 GB (320 W) with 29 GiB of RAM, a PCIe 5 SSD and about 60% of the experts on the SSD.
-Each number is the mean of two runs:
+```sh
+git clone https://github.com/BriceLancaster/basalt basalt-fork
+cd basalt-fork
+cmake --workflow --preset release
+```
+
+What it adds:
+
+- **Faster Mistral 5 Nano when RAM is short.** The parts of the model (experts) that fit neither in VRAM nor in RAM are read
+  straight from the SSD, several at once, instead of through the memory-mapped pack ([how](docs/models/mistral5.md#memory)). It
+  leaves less RAM free. Other models still read as before. The original has its own version of this since 0.12.0; the two have not
+  been compared yet.
+- **Sessions an app can save.** Over `/v1/native/sessions`, a program keeps its own conversation with a model, streams or stops a
+  reply, saves the conversation to disk, and goes on later without the model reading it all again. A saved one is checked when it is
+  loaded, and opens only in the same model with the same settings ([API](docs/api.md)).
+  [bloomery](https://github.com/BriceLancaster/bloomery) uses this to keep several agents on one card.
+- **Plain text prompts start correctly.** `/v1/completions` now adds the start token that the model expects. Without it, Mistral 5
+  Nano sometimes ran on with repeated characters after a correct answer.
+- **The thinking limit is exact** for models that open their own thinking, such as Mistral 5 Nano. It could run a few tokens over.
+
+### Speed on a gaming PC
+
+These numbers come from this fork, not from the original project. All are from one PC: an RTX 5080 16 GB, 32 GB of RAM (29 GiB
+usable) and a fast PCIe 5 SSD. Speeds are in tokens per second (tok/s); a token is a short word or a piece of one.
+
+With the code that is here now, in Basalt's own benchmark (all in tok/s):
+
+| Model | Conversation | Prose | JSON | Reading a long prompt | Reads the SSD while writing |
+|---|---:|---:|---:|---:|---|
+| Qwen4-35B-A3B (NVFP4) | 315 | 259 | 671 | 18,920 | barely |
+| Muse Glimmer 1.5 (3-bit) | 149 | 109 | 564 | 2,533 | no |
+| Qwen3.8-Flash-Next (3-bit) | 61 | 65 | not run | 1,999 | yes |
+| Mistral 5 Nano (MXFP4) | 50 | 57 | 215 | 5,288 | yes |
+
+Each is the mean of three runs, except Flash-Next, which ran once. This fork does not change Qwen4's speed. The card's clock was
+capped below its normal speed, so the same card at its standard settings may be faster.
+
+Mistral 5 Nano before and after the SSD change, each the mean of two runs, with about 60% of the experts on the SSD:
 
 | | Before | After | Speedup |
 |---|---:|---:|---:|
@@ -171,8 +207,26 @@ Each number is the mean of two runs:
 | Long prompt (14,856 tokens), time to read | 15.5 s | 2.9 s | 5.3x |
 | Lowest free RAM | 7.5 to 7.9 GiB | 2.6 to 3.7 GiB | |
 
-A machine that holds every expert in VRAM and RAM does not gain from this. Each run, the quality check and the conditions:
-[Mistral 5 Nano](docs/models/mistral5.md#experts-on-the-ssd).
+A PC that holds every expert in VRAM and RAM does not gain from this.
+
+### Being tested: a faster Flash-Next
+
+**This is not in the code here yet.** A similar SSD change for Qwen3.8-Flash-Next is in
+[pull request 17](https://github.com/BriceLancaster/basalt/pull/17), which also moves this fork to release 0.12.0. The speeds below
+come from an earlier test build on the code that is here now. The version in the pull request has not run on a graphics card yet.
+
+| Flash-Next, 3-bit (UD-IQ3_XXS) | Conversation, tok/s | Prose, tok/s |
+|---|---:|---:|
+| Before, 2 runs | 58.0, 55.9 | 65.9, 65.4 |
+| Before, 5 other runs that day | 56.4 to 61.6 | 61.3 to 66.2 |
+| After, 2 runs | 70.8, 72.5 | 70.5, 72.9 |
+| After, 3 later runs | 65.2, 67.3, 65.4 | 65.4, 67.8, 66.8 |
+
+Conversation was faster in every run, while prose overlaps, so its gain can be small or none. It varies because Basalt divides the
+experts a little differently at each start. Long prompts take as long as before, and the lowest free RAM fell from about 8.7 GB to
+3.4 GB.
+
+The 4-bit version, an imitation of an 8 GB card, and how all this was measured: [measurements](docs/fork-measurements.md).
 
 ## Video
 
