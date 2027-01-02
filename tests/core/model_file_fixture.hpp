@@ -41,6 +41,7 @@ inline std::string write_model(const fs::path& path, const std::vector<Sec>& sec
         file.insert(file.end(), secs[i].data.begin(), secs[i].data.end());
         SectionEntry e{};
         std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
+        std::memset(e.sha256, (int) i + 1, sizeof e.sha256);   // nothing checks it: the section's number, from 1
         e.offset = off;
         e.bytes = secs[i].data.size();
         std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);

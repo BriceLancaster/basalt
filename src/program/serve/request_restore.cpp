@@ -240,7 +240,8 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own adapter: a parked conversation may hold the wanted one when the live
     // conversation does not
-    if (runtime_.o.prompt_cache > 0) respell_prompt();
+    // a native session's tokens are its own: no held chat's spelling of the same text replaces them
+    if (runtime_.o.prompt_cache > 0 && !runtime_.native_infer_) respell_prompt();
     // Compare against the post-respell prompt and media positions so a yielded read before the first image resumes.
     if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
@@ -271,6 +272,22 @@ Flow Request::restore() {
     const auto select_sources = [&] {
         resume = 0;
         from_live = false;
+        if (runtime_.native_infer_) {   // a native session continues from its own tokens, never the conversation cache
+            if (!runtime_.live.empty() && starts_with(runtime_.live, runtime_.live_imgs) &&
+                runtime_.slot_session(std::max(own_slot, 0)).can_resume((int64_t) runtime_.live.size(), n - 1)) {
+                resume = (int64_t) runtime_.live.size();
+                from_live = true;
+            } else {
+                runtime_.live_ok = false;   // read again from the start, and no tier takes what the cells held
+            }
+            slot_source = -1;
+            parked = {};
+            in_tokens = 0;
+            in_live = false;
+            on_disk = {};
+            from_disk = false;
+            return;
+        }
         if (runtime_.o.prompt_cache > 0 && want_adapter == runtime_.adapter_cached) {
             // a read given up part-way serves its own request again, not every prompt that starts with it
             if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs) &&

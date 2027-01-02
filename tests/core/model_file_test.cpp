@@ -125,6 +125,7 @@ int main() {
     check(m.open(path, err), "open: " + err);
     check(m.find("gguf") != nullptr && m.find("nothing") == nullptr, "find");
     check(m.range("gguf").offset % kSectionAlign == 0 && m.range("gguf").bytes == gg.size(), "a section is aligned and sized");
+    check(m.sections()[1].sha256[0] == 2 && m.sections()[1].sha256[31] == 2, "a section keeps the hash its entry records");
     check(m.range("nothing").empty(), "an absent section is an empty range");
     std::vector<uint8_t> raw;
     check(m.read("gguf", raw, err) && raw.size() == gg.size() && raw[5] == 5, "read a section");

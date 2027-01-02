@@ -170,6 +170,8 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert_used = geometry.dense() ? 0 : geometry.n_expert_used;
     d.n_ff_exp = geometry.n_ff;
     d.n_vocab = 248320;
+    if (const MetaValue* v = g.get("qwen4exp.context_length")) d.context_length = (int64_t) v->u;
+    else if (const MetaValue* v = g.get("qwen4exp.max_position_embeddings")) d.context_length = (int64_t) v->u;
     return d;
 }
 

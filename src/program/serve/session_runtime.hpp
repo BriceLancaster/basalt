@@ -6,12 +6,14 @@
 
 #include "batch_plan.hpp"
 #include "media_cache.hpp"
+#include "native_slots.hpp"
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "sfx_sync_task.hpp"
 #include "decode_loop.hpp"
 #include "basalt_version.h"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/native_kv.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
@@ -31,6 +33,8 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <sstream>
 #include <thread>
 
 namespace basalt::program::serve {
@@ -171,6 +175,25 @@ public:
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    // native_session.cpp
+    NativeSlots native_;
+    int native_slot_ = -1;   ///< the slot a native session's reply runs in, -1 outside one
+    void native_command(const std::string& cmd) override;
+    basalt::core::NativeKvIdentity native_identity(int64_t n_ctx) const;
+    bool native_holds(int b) const override { return b == native_slot_ || native_.holds(b); }
+    void native_claim_slot(int slot);
+    void native_leave_cells(int slot);
+    bool native_give_room(int keep);
+    bool native_capture(const NativeSession& s, basalt::core::SavedConversation& image, std::string& e);
+    bool native_restore(NativeSession& s, const basalt::core::SavedConversation& image, std::string& e,
+                        basalt::core::ConversationKvRead* cells = nullptr, bool* refused = nullptr);
+    size_t native_copy_bytes(const NativeSession& s) const;
+    bool native_admit(uint64_t need, bool pieces, std::string& e);
+    void native_save(const std::string& id, const NativeSession& s, const std::string& path);
+    void native_load(const std::string& id, NativeSession& s, const std::string& path);
+    Flow native_request(const NativeSession& s, std::vector<int32_t>& tokens);
+    void native_infer(NativeSession& s, int64_t max_new, const std::string& rest);
+    void native_go_back(NativeSession& s, NativeSession::Turn turn);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
