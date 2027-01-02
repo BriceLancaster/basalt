@@ -72,6 +72,16 @@ class Derivation(Tmp):
         self.assertNotIn("vision", cfg)
         self.assertEqual(engine_args(cfg), cfg["args"])
 
+    def test_the_token_that_opens_a_raw_text(self):
+        """The pack's BOS, only where the pack says a text gets one."""
+        def start(**kv):
+            path = self.build(meta={"gguf_kv": {f"tokenizer.ggml.{k}": v for k, v in kv.items()}})
+            return modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))["text_start"]
+        self.assertEqual(start(add_bos_token=True, bos_token_id=0), "a")
+        self.assertEqual(start(add_bos_token=False, bos_token_id=0), "")
+        self.assertEqual(start(bos_token_id=0), "")
+        self.assertEqual(start(add_bos_token=True), "")
+
     def test_cache_key_is_the_meta_hash(self):
         path = self.build()
         key = ModelFile(path).sections["meta"][2].hex()[:16]

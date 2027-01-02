@@ -400,7 +400,12 @@ class ServiceCore:
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
+        self.text_start = ""                             # the token a raw prompt opens with, from the pack ("": none)
         self._stop_ids = None
+
+    def raw_text(self, text: str) -> str:
+        """A raw prompt as the model reads it: behind the pack's opening token, unless the client wrote it."""
+        return text if text.startswith(self.text_start) else self.text_start + text
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()

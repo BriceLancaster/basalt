@@ -176,7 +176,8 @@ While required parameters remain, the grammar also restricts closing tags on the
 
 `POST /v1/completions` and the KoboldCpp API (`POST /api/v1/generate`, `POST /api/extra/generate/stream`) continue the
 prompt as plain text: no chat template, no thinking, no tool parsing, so a grammar there is held from the first
-generated token.
+generated token. Where the pack says a text opens with a token (`tokenizer.ggml.add_bos_token`; Mistral 5 Nano's `<s>`), the
+server puts it in front, unless the prompt already starts with it.
 
 ## Thinking loops
 
