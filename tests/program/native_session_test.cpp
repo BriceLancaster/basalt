@@ -609,7 +609,7 @@ void test_a_held_chat_does_not_respell_a_session() {
     basalt::core::SavedConversation held;
     held.live.ids.assign(21, 3);
     held.live.ids[0] = 4;
-    held.live.state_a.resize(sizeof(uint64_t));
+    held.live.state_a = decltype(held.live.state_a)(sizeof(uint64_t));
     held.kv.resize(1);
     CHECK(g.rt->conversations->put(std::move(held), 0));
     std::vector<int32_t> spelled{4};
