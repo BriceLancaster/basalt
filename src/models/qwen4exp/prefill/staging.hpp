@@ -38,11 +38,13 @@ struct Stager {
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
-    // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    // are copied from `src`. With `ring` the bytes come from the place that still has them, else from a read around the
+    // file cache
+    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; core::FileRing* ring = nullptr; };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
     static constexpr int kIoThreads = 16;
     std::vector<uint8_t*> buf;
+    std::vector<const uint8_t*> at;               // where the job's bytes start in its buffer
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<cudaEvent_t> dma_done;

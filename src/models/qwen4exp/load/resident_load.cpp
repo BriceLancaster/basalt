@@ -74,6 +74,7 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        uint64_t ring_bytes = 0;
         uint64_t arena_room = 0;   // the room below an explicit budget that holds the whole copy (0: the budget stands)
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
@@ -86,6 +87,8 @@ int resident_load(Context& context) {
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(hm, ram_res, o.resident_pin, base_extra, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
+            // read around the file cache instead, they take the same RAM for a ring of their own
+            if (cache_keep > 0 && src.open_file_ring()) ring_bytes = cache_keep;
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
             const uint64_t room_avail = have_hm
@@ -194,8 +197,16 @@ int resident_load(Context& context) {
         }
         if (resident_ok) {
             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
-            context.after->push_back([&](std::string& e) {
+            context.after->push_back([&, ring_bytes](std::string& e) {
                 if (!src.finish_complement(context.loader->unbuffered(), e)) return false;
+                if (ring_bytes > 0) {
+                    std::string why;
+                    if (src.fill_file_ring(ring_bytes, why))
+                        basalt::log::info("basalt generate", "the experts left in the file are read around the file cache, "
+                                             "into %.1f GiB of RAM", (double) ring_bytes / 1073741824.0);
+                    else
+                        basalt::log::warn("basalt generate", "%s: they are read through the file cache", why.c_str());
+                }
                 if (o.serve) basalt::platform::watch_resident_ram(true, src.resident_bytes());
                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                      "cache; adaptive swaps %s",

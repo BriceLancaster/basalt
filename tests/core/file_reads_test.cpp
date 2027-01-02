@@ -1,5 +1,8 @@
-// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
+// tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment, a FileRing hands its
+// places out and finds their bytes again, and a FileVisit computes each blob once as it lands (no GPU).
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/file_ring.hpp"
+#include "basalt/core/file_visit.hpp"
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -27,6 +30,69 @@ static int g_fail = 0;
 using basalt::core::FileReads;
 using basalt::platform::FileCache;
 
+// A visit hands every want over once with its bytes, after the caller's own work, in rounds when the ring is small; a
+// failed read leaves its want out, and the ring serves the next visit.
+static void visit_test(const std::string& path, int fd, const std::vector<uint8_t>& data) {
+    using basalt::core::FileVisit;
+    constexpr uint64_t kBlob = 100000, kStride = basalt::core::file_place_bytes(kBlob);
+    constexpr int kPlaces = 3;
+    uint8_t* mem = (uint8_t*) basalt::platform::alloc_aligned(kPlaces * kStride, 4096);
+    std::string err;
+    basalt::core::FileRing ring;
+    CHECK(ring.open(path, fd, err));
+    CHECK(!ring.is_open());
+    ring.set_places(mem, kPlaces, kStride);
+    CHECK(ring.is_open());
+    FileVisit visit;
+    const auto check = [&](const std::vector<FileVisit::Want>& wants, size_t good) {
+        std::vector<int> seen(wants.size(), 0);
+        int own = 0;
+        size_t calls = 0, done = 0;
+        const bool ok = visit.run(ring, wants, [&](const std::vector<FileVisit::Landed>& landed) {
+            if (landed.empty()) {
+                ++own;
+                CHECK(calls == 0);
+            }
+            ++calls;
+            for (const FileVisit::Landed& x : landed) {
+                ++seen[x.want];
+                ++done;
+                CHECK(std::memcmp(x.bytes, data.data() + wants[x.want].off, wants[x.want].bytes) == 0);
+            }
+        }, err);
+        CHECK(own == 1);
+        CHECK(ok == (good == wants.size()));
+        CHECK(done == good);
+        for (int n : seen) CHECK(n <= 1);
+    };
+    check({}, 0);
+    check({{0, kBlob}, {kBlob, kBlob}}, 2);
+    check({{kBlob, kBlob}, {0, 50}}, 2);                       // both still in the ring
+    std::vector<FileVisit::Want> many;
+    for (uint64_t i = 0; i < 10; ++i) many.push_back({i * kBlob + i, kBlob - i});
+    check(many, many.size());                                 // more than the places
+    check({{5 * kBlob, kBlob}, {5 * kBlob, kBlob}}, 2);         // the same expert twice
+    check({{data.size() + (1u << 20), kBlob}}, 0);             // past the end: the read fails
+    check({{data.size() + (1u << 20), kBlob}}, 0);             // and its place has no bytes
+    check(many, many.size());
+    bool landed = false;
+    uint8_t* held[kPlaces];
+    for (int i = 0; i < kPlaces; ++i) held[i] = ring.claim((uint64_t) i, landed);
+    check({{7 * kBlob, kBlob}}, 0);                            // every place is held elsewhere
+    for (uint8_t* p : held) ring.release(p, false);
+    check({{7 * kBlob, kBlob}}, 1);
+
+    // one blob now, whatever its alignment, and the file's last bytes
+    std::vector<uint8_t> raw((size_t) basalt::core::file_read_room(kBlob) + 4096);
+    uint8_t* buf = raw.data() + (4096 - (uintptr_t) raw.data() % 4096) % 4096;
+    for (const uint64_t off : {(uint64_t) 0, (uint64_t) 4095, (uint64_t) 8192, (uint64_t) 1234567, (uint64_t) (data.size() - kBlob)}) {
+        const uint8_t* p = ring.reads().read_now(off, kBlob, buf, err);
+        CHECK(p != nullptr && std::memcmp(p, data.data() + off, kBlob) == 0);
+    }
+    CHECK(ring.reads().read_now(data.size() + (1u << 20), kBlob, buf, err) == nullptr);
+    basalt::platform::free_aligned(mem);
+}
+
 int main() {
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test.bin";
     constexpr size_t kBytes = (9u << 20) + 12345;   // not a multiple of the alignment: the last blob ends mid-page
@@ -40,6 +106,7 @@ int main() {
     }
     const int fd = basalt::platform::open_fd_utf8(path);
     CHECK(fd >= 0);
+    visit_test(path, fd, data);
     FileReads reads;
     std::string err;
     CHECK(reads.open(path, fd, err));
@@ -243,6 +310,52 @@ int main() {
     CHECK(areads.wait(err));
     CHECK(std::memcmp(again_al, adata.data(), 4096) == 0);
     basalt::platform::free_aligned(again_al);
+    // the ring: a claim reads into its place, a later claim or find has the bytes until the place is claimed again
+    {
+        constexpr int kPlaces = 4;
+        constexpr uint64_t kBlob = 8192;
+        static_assert(basalt::core::file_place_bytes(kBlob - 1) == kBlob && basalt::core::file_place_bytes(kBlob) == kBlob);
+        uint8_t* mem = (uint8_t*) basalt::platform::alloc_aligned(kPlaces * kBlob, 4096);
+        basalt::core::FileRing ring;
+        CHECK(!ring.is_open());
+        CHECK(ring.open(apath, afd, mem, kPlaces, kBlob, err));
+        const auto fill = [&](uint64_t off) {
+            bool landed = true;
+            uint8_t* p = ring.claim(off, landed);
+            CHECK(p && !landed);
+            ring.reads().start({{off, kBlob, p}});
+            CHECK(ring.reads().wait(err));
+            return p;
+        };
+        uint8_t* first = fill(0);
+        CHECK(ring.find(0) == nullptr);   // claimed, not yet landed
+        ring.release(first);
+        const uint8_t* found = ring.find(0);
+        CHECK(found == first && std::memcmp(found, adata.data(), kBlob) == 0);
+        for (uint64_t i = 1; i < kPlaces; ++i) ring.release(fill(i * kBlob));
+        // the ring comes round: the held place is passed over, the next one gives its bytes up
+        uint8_t* next = fill(kPlaces * kBlob);
+        CHECK(next == ring.place(1));
+        CHECK(ring.find(2 * kBlob) == nullptr);   // half of the places are held
+        ring.release(next);
+        CHECK(ring.find(kBlob) == nullptr);
+        bool landed = false;
+        uint8_t* again_first = ring.claim(0, landed);
+        CHECK(landed && again_first == first);
+        ring.release(again_first);
+        ring.release(found);
+        // every place held: no claim; a claim whose read failed leaves nothing to find
+        uint8_t* held[kPlaces];
+        for (int i = 0; i < kPlaces; ++i) held[i] = ring.claim((uint64_t) (10 + i) * kBlob, landed);
+        CHECK(ring.claim(20 * kBlob, landed) == nullptr);
+        for (uint8_t* p : held) ring.release(p, /*landed=*/false);
+        CHECK(ring.find(10 * kBlob) == nullptr);
+        ring.release(fill(0));
+        ring.clear();
+        CHECK(ring.find(0) == nullptr);
+        CHECK(ring.reads().wait(err));
+        basalt::platform::free_aligned(mem);
+    }
     // an empty batch completes at once
     areads.start({});
     CHECK(areads.wait(err));

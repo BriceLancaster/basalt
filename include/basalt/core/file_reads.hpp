@@ -13,11 +13,18 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace basalt::core {
+
+/// The buffer a FileReads::read_now of `bytes` needs: the whole aligned blocks they can touch.
+constexpr uint64_t file_read_room(uint64_t bytes) {
+    constexpr uint64_t unit = platform::DirectFile::alignment();
+    return (bytes + 2 * unit - 1) / unit * unit;
+}
 
 class FileReads {
 public:
@@ -59,6 +66,11 @@ public:
     /// was left, -1 when a blob could not be read (the marks mean nothing then). Still call `wait` to drain the batch.
     int next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n);
 
+    /// `bytes` of the file at `off`, read now into `buf`, which is aligned to DirectFile::alignment() and has room for
+    /// file_read_room(bytes): they start at the returned address. nullptr (with `err`) when the read failed. From any thread,
+    /// beside the batches.
+    const uint8_t* read_now(uint64_t off, uint64_t bytes, uint8_t* buf, std::string& err);
+
 private:
     struct Piece {
         uint64_t at = 0;          ///< file offset of the read, aligned if the file needs it
@@ -75,6 +87,7 @@ private:
     void complete(const Blob& blob, bool ok);
 
     platform::DirectFile direct_;
+    std::shared_mutex direct_mu_;   ///< a batch that failed closes direct_ only between read_now's reads
     int fd_ = -1;
     uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;

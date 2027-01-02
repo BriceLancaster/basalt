@@ -355,6 +355,13 @@ void FileExpertSource::close() {
     std::lock_guard<std::mutex> g(advise_mu_);
     advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
+    ring_.reset();   // its reads use the file this closes
+    if (ring_memory_ != nullptr) {
+        if (ring_locked_ > 0) basalt::platform::unlock_resident(ring_memory_, ring_locked_);
+        basalt::platform::free_aligned(ring_memory_);
+        ring_memory_ = nullptr;
+        ring_locked_ = 0;
+    }
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
@@ -567,6 +574,39 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
         return false;
     fd = file_->fd();
     offset = file_off_ + (uint64_t) (b - base_);
+    return true;
+}
+
+bool FileExpertSource::open_file_ring() {
+    if (!file_) return false;
+    if (!ring_) {
+        auto ring = std::make_unique<FileRing>();
+        std::string err;
+        if (!ring->open(path_, file_->fd(), err)) return false;
+        ring_ = std::move(ring);
+    }
+    return ring_->unbuffered();
+}
+
+bool FileExpertSource::fill_file_ring(uint64_t bytes, std::string& err) {
+    uint64_t largest = 0;
+    for (uint64_t b : layer_blob_bytes_) largest = std::max(largest, b);
+    for (uint64_t b : expert_bytes_) largest = std::max(largest, b);
+    const uint64_t stride = file_place_bytes(largest);
+    const uint64_t places = std::min<uint64_t>(stride ? bytes / stride : 0, (uint64_t) blobs_);
+    if (places < 2 || !ring_ || ring_memory_ != nullptr) {
+        err = "no room for the places of the experts read from the file";
+        return false;
+    }
+    ring_memory_ = (uint8_t*) basalt::platform::alloc_aligned((size_t) (places * stride), 2u << 20);
+    if (ring_memory_ == nullptr) {
+        err = "cannot allocate the places of the experts read from the file";
+        return false;
+    }
+    basalt::platform::advise_hugepages(ring_memory_, places * stride);
+    std::memset(ring_memory_, 0, (size_t) (places * stride));   // taken now: what sizes itself by the free RAM sees it gone
+    ring_locked_ = basalt::platform::lock_resident(ring_memory_, places * stride).locked_bytes;
+    ring_->set_places(ring_memory_, (int) places, stride);
     return true;
 }
 

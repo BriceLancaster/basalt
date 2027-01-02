@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_visit.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 
@@ -109,6 +110,12 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    /// The window's jobs whose experts only the file holds (ExpertSource::file_ring): their bytes there, their indices in
+    /// jobs_multi (rising; -1 once run), and the batch handed to the pool.
+    std::vector<FileVisit::Want> file_wants;
+    std::vector<int> file_jobs;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> file_batch;
+    FileVisit file_visit;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;

@@ -281,7 +281,8 @@ bool Engine::adapt() {
     for (const Swap& s : swaps) {
         const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
         const int32_t slot = host_res[out];
-        const uint8_t* b = srcp->blob(s.layer, s.in);
+        const basalt::core::HostBlob host(*srcp, s.layer, s.in);
+        const uint8_t* b = host.get();
         const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
         GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
@@ -553,7 +554,8 @@ bool Engine::xq_advance(bool wait) {
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
-                    const uint8_t* b = srcp->blob(x.layer, x.in);
+                    const basalt::core::HostBlob host(*srcp, x.layer, x.in);
+                    const uint8_t* b = host.get();
                     const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
                     if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
                                                         cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {

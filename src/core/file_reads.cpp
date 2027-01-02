@@ -90,6 +90,20 @@ bool FileReads::wait_one(const ReadState& state, std::string& err) {
     return false;
 }
 
+const uint8_t* FileReads::read_now(uint64_t off, uint64_t bytes, uint8_t* buf, std::string& err) {
+    const uint64_t at = off / kAlign * kAlign, skip = off - at;
+    const uint64_t length = (skip + bytes + kAlign - 1) / kAlign * kAlign;
+    {
+        std::shared_lock<std::shared_mutex> lk(direct_mu_);
+        // the file's last block is short of an aligned read
+        if (direct_.is_open() && at + length <= direct_.size())
+            return direct_.read_all(at, buf, length, err) ? buf + skip : nullptr;
+    }
+    if (platform::pread_all(fd_, buf, bytes, off)) return buf;
+    err = "cannot read an expert from the pack";
+    return nullptr;
+}
+
 int FileReads::next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n) {
     for (;;) {
         const ReadState* first_pending = nullptr;
@@ -221,7 +235,10 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
         if (n <= 0) {
-            direct_.close();
+            {
+                std::lock_guard<std::shared_mutex> lk(direct_mu_);
+                direct_.close();
+            }
             for (int buf = 0; buf < kDepth; ++buf) {
                 if (active[buf]) {
                     by_cache(pieces_[(size_t) piece_of[buf]]);

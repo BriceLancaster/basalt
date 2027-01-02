@@ -30,6 +30,10 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   is held: the PLE rows at the largest chunk, a split's hand-offs, and the peer's prompt layers' weights, hand-offs and staging.
   Each buffer takes its held RAM when it is made; what none takes goes back before the top-up. The copy then leaves
   `--ram-reserve-mib` free beside the driver's page tracking (`RAM floor X GiB of N GiB free` when experts stay on the SSD).
+  The RAM is the same when experts stay on the SSD: where the file system takes unbuffered reads, a ring of recently read
+  experts holds what the file cache's floor would ([memory floors](../running.md#memory-floors)). Their reads go
+  around the file cache, several at once from several cores, and the CPU computes the RAM's experts beside them and the
+  file's as they land. A prompt and the adaptive swaps take what the ring still has.
   The start's pass fills the main card first; the copy takes its RAM as the pass reads into it and is page-locked once read.
 - **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
   start warns when `gpu` is unset and more are visible.

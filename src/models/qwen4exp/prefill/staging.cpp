@@ -6,6 +6,9 @@ namespace basalt::prefill {
 bool Stager::init(size_t blob_bytes, int nthreads) {
     cudaGetDevice(&device);
     buf.assign((size_t) kRing, nullptr);
+    at.assign((size_t) kRing, nullptr);
+    constexpr size_t align = platform::DirectFile::alignment();
+    blob_bytes = (size_t) core::file_read_room(blob_bytes);
     pinned.assign((size_t) kRing, 0);
     dma_done.assign((size_t) kRing, nullptr);
     pageable.resize(kRing);
@@ -13,8 +16,9 @@ bool Stager::init(size_t blob_bytes, int nthreads) {
         pinned[i] = cudaHostAlloc((void**) &buf[i], blob_bytes, cudaHostAllocDefault) == cudaSuccess;
         if (!pinned[i]) {
             cudaGetLastError();
-            pageable[(size_t) i].resize(blob_bytes);
-            buf[i] = pageable[(size_t) i].data();
+            pageable[(size_t) i].resize(blob_bytes + align);
+            const size_t over = (size_t) ((uintptr_t) pageable[(size_t) i].data() % align);
+            buf[i] = pageable[(size_t) i].data() + (over ? align - over : 0);
         }
         if (cudaEventCreateWithFlags(&dma_done[i], cudaEventDisableTiming) != cudaSuccess) return false;
     }
@@ -61,7 +65,19 @@ void Stager::work() {
             // was a ring entry the routing skipped (an event never recorded returns at once)
             cudaEventSynchronize(dma_done[b]);
             const Job& jb = jobs[(size_t) j];
-            if (jb.fd >= 0) {
+            at[(size_t) b] = buf[b];
+            std::string err;
+            const uint8_t* read = nullptr;
+            if (const uint8_t* held = jb.ring != nullptr ? jb.ring->find(jb.off) : nullptr) {
+                std::memcpy(buf[b], held, jb.bytes);
+                jb.ring->release(held);
+                read = buf[b];
+            } else if (jb.ring != nullptr) {
+                read = jb.ring->reads().read_now(jb.off, jb.bytes, buf[b], err);
+            }
+            if (read != nullptr) {
+                at[(size_t) b] = read;
+            } else if (jb.fd >= 0) {
                 if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
             } else {
                 const size_t a = (size_t) j + kAhead;
@@ -121,7 +137,7 @@ void Stager::start(std::vector<Job>&& js) {
 
 const uint8_t* Stager::wait(int j) {
     while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
-    return buf[j % kRing];
+    return at[(size_t) (j % kRing)];
 }
 
 cudaError_t Stager::issued_one(int j, cudaStream_t copy) {
@@ -140,7 +156,11 @@ Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const uint8_
     Stager::Job j{b, bytes};
     int fd = -1;
     uint64_t off = 0;
-    if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }
+    if (src.file_extent(l, e, fd, off)) {
+        j.fd = fd;
+        j.off = off;
+        j.ring = src.file_ring();
+    }
     return j;
 }
 
