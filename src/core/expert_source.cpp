@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -312,8 +312,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         return false;
     }
     const std::string& path = experts.path;
-    uint64_t fsize = 0;
-    if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
+    auto file = experts.file ? experts.file : platform::OpenedFile::open(path);
+    if (!file) { err = "FileExpertSource: cannot open " + path; return false; }
+    const uint64_t fsize = file->size();
     // a whole file is exactly the experts; a section must be, and lie inside the file
     const uint64_t have = experts.bytes != 0 ? experts.bytes : fsize;
     if (have != want || experts.offset > fsize || have > fsize - experts.offset) {
@@ -331,12 +332,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     mo.bytes = want;
     mo.shared = true;
     std::string map_err;
-    auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
+    auto view_map = platform::MappedFile::open_ro_fd(file->fd(), path, &map_err, mo);
     if (!view_map) { err = "FileExpertSource: " + map_err; return false; }
-    // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
-    // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
-    // falls back to copying from the view.
-    fd_ = platform::open_fd_utf8(path);
+    file_ = std::move(file);
     path_ = path;
     view_ = std::move(*view_map);
     file_off_ = experts.offset;
@@ -357,6 +355,13 @@ void FileExpertSource::close() {
     std::lock_guard<std::mutex> g(advise_mu_);
     advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
+    ring_.reset();   // its reads use the file this closes
+    if (ring_memory_ != nullptr) {
+        if (ring_locked_ > 0) basalt::platform::unlock_resident(ring_memory_, ring_locked_);
+        basalt::platform::free_aligned(ring_memory_);
+        ring_memory_ = nullptr;
+        ring_locked_ = 0;
+    }
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
         else if (complement_pinned_ && !complement_partial_) (void) cudaFreeHost(complement_arena_);
@@ -430,8 +435,7 @@ void FileExpertSource::close() {
     file_us_.store(0);
     basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     view_.reset();
-    platform::close_fd(fd_);
-    fd_ = -1;
+    file_.reset();
     path_.clear();
     base_ = nullptr;
     blobs_ = 0;
@@ -443,7 +447,7 @@ void FileExpertSource::close() {
     layer_blob_bytes_.clear();
     expert_bytes_.clear();
     expert_off_.clear();
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
 }
 
 
@@ -563,13 +567,46 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
     const uint8_t* b = mapped_blob(layer, expert);
-    if (b == nullptr || fd_ < 0) return false;
+    if (b == nullptr || !file_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     // a blob held in RAM (the complement, or a staged exchange) is not read from the file
     if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
         return false;
-    fd = fd_;
+    fd = file_->fd();
     offset = file_off_ + (uint64_t) (b - base_);
+    return true;
+}
+
+bool FileExpertSource::open_file_ring() {
+    if (!file_) return false;
+    if (!ring_) {
+        auto ring = std::make_unique<FileRing>();
+        std::string err;
+        if (!ring->open(path_, file_->fd(), err)) return false;
+        ring_ = std::move(ring);
+    }
+    return ring_->unbuffered();
+}
+
+bool FileExpertSource::fill_file_ring(uint64_t bytes, std::string& err) {
+    uint64_t largest = 0;
+    for (uint64_t b : layer_blob_bytes_) largest = std::max(largest, b);
+    for (uint64_t b : expert_bytes_) largest = std::max(largest, b);
+    const uint64_t stride = file_place_bytes(largest);
+    const uint64_t places = std::min<uint64_t>(stride ? bytes / stride : 0, (uint64_t) blobs_);
+    if (places < 2 || !ring_ || ring_memory_ != nullptr) {
+        err = "no room for the places of the experts read from the file";
+        return false;
+    }
+    ring_memory_ = (uint8_t*) basalt::platform::alloc_aligned((size_t) (places * stride), 2u << 20);
+    if (ring_memory_ == nullptr) {
+        err = "cannot allocate the places of the experts read from the file";
+        return false;
+    }
+    basalt::platform::advise_hugepages(ring_memory_, places * stride);
+    std::memset(ring_memory_, 0, (size_t) (places * stride));   // taken now: what sizes itself by the free RAM sees it gone
+    ring_locked_ = basalt::platform::lock_resident(ring_memory_, places * stride).locked_bytes;
+    ring_->set_places(ring_memory_, (int) places, stride);
     return true;
 }
 
@@ -633,7 +670,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) ++reads_;
+    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 

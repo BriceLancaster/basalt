@@ -3,8 +3,13 @@
 
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/file_visit.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+
+namespace basalt::adapter {
+class Bank;
+}
 
 namespace basalt::core {
 
@@ -105,6 +110,12 @@ struct ExpertDispatch {
     std::vector<uint8_t> nact_multi;
     std::vector<basalt::kernels::cpu::ExpertJobMulti> jobs_multi;
     std::vector<int16_t> job_of;
+    /// The window's jobs whose experts only the file holds (ExpertSource::file_ring): their bytes there, their indices in
+    /// jobs_multi (rising; -1 once run), and the batch handed to the pool.
+    std::vector<FileVisit::Want> file_wants;
+    std::vector<int> file_jobs;
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> file_batch;
+    FileVisit file_visit;
     /// The verify window's GPU plan (VRAM hits + the PCIe share of the misses); `pcie_num`/256 of each layer's distinct
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
@@ -127,6 +138,10 @@ struct ExpertDispatch {
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
+    /// The adapters, and the one of each row of the window being dispatched (-1: the base model); null: a window of the base model's, or
+    /// no adapter has factors for routed experts.
+    const adapter::Bank* adapters = nullptr;
+    const int32_t* row_adapter = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
     /// The server's expert map: the sample's routed entries in verify windows (counted once the server asks for it).
     ExpertMapTally map;

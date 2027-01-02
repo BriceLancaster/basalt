@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::core {
@@ -24,6 +25,9 @@ class FileRing {
 public:
     /// `places` places of `stride` bytes at `base`, which stays the caller's; `path` and `fd` as in FileReads::open.
     bool open(const std::string& path, int fd, uint8_t* base, int places, uint64_t stride, std::string& err);
+    /// The same in two steps, for a caller that sizes its memory by unbuffered(): the file, then the places.
+    bool open(const std::string& path, int fd, std::string& err) { return reads_.open(path, fd, err); }
+    void set_places(uint8_t* base, int places, uint64_t stride);
     bool is_open() const { return base_ != nullptr; }
     int places() const { return (int) places_.size(); }
     uint8_t* place(int i) const { return base_ + (size_t) i * stride_; }
@@ -57,6 +61,7 @@ private:
     uint64_t stride_ = 0;
     std::mutex mu_;
     std::vector<Place> places_;
+    std::unordered_map<uint64_t, size_t> landed_;   ///< the place that has the bytes at an offset
     size_t next_ = 0;
     size_t held_ = 0;             ///< places with a hold
 };

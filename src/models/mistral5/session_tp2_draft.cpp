@@ -12,9 +12,9 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -58,9 +58,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
     const size_t partial_off = (bk::mx_screen_scratch_bytes(head.rows) + 255) & ~(size_t) 255;
     auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(ds.screen) + partial_off);
 
-    if (rank == 0) dump_draft_step_ = 0;
     for (int j = 0; j < n; ++j) {
-        if (rank == 0) dump_draft_step_ = j;
         const int32_t* pos = ds.io + j;
         const int32_t* tok = ds.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, st);
@@ -77,13 +75,11 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
                                      w.lat, LT, LT, E, 1, st);
         bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
-        if (rank == 0 && m_.routing_dump().on())
-            m_.routing_dump().capture_draft(j, 1, w.ids, w.rw, st);
         cudaEventRecord(fork_ev, st);
         cudaStreamWaitEvent(side, fork_ev, 0);
         {
             const bk::PdlScope pdl(true, true);
-            moe_local_tp2(rank, w, mt.moe, 1, side);
+            moe_local_tp2(rank, w, mt.moe, 1, w.ids, side);
         }
         cudaEventRecord(join_ev, side);
 
@@ -147,7 +143,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     cudaStreamWaitEvent(side, fork_ev, 0);
     {
         const bk::PdlScope pdl(true, true);
-        moe_local_tp2(rank, w, mt.moe, rows, side);
+        moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
     }
     cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
@@ -268,7 +264,6 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
                         cudaMemcpyDeviceToHost, stream_);
     }
     ds_.pending = n;
-    if (steps > 0 && m_.mtp(0)) m_.routing_dump().arm_drafts(steps, 1, m_.mtp(0)->moe.layer);
     // Overlap main-layer expert table rebuild and copy-stream H2D behind the draft chain.
     if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), err)) {
         ds_.pending = 0;
@@ -291,10 +286,6 @@ model::Result Session::draft_end_tp2(int32_t* ids, float* conf, int max_n, int& 
         return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
     }
     if (std::string err; m_.tp_experts()->failed(err)) { ds_.pending = 0; return {model::Status::Error, "mistral5: tensor-mode drafter: " + err}; }
-    if (std::string err; m_.routing_dump().on() && !m_.routing_dump().flush_drafts(err)) {
-        ds_.pending = 0;
-        return {model::Status::Error, "mistral5: " + err};
-    }
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) ids[i] = ds_.io_h[kMaxDrafts + 1 + i], conf[i] = ds_.lp_h[(size_t) i * bk::kLogprobStride];
     ds_.pending = 0;

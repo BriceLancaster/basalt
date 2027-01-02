@@ -210,7 +210,7 @@ Flow SessionRuntime::native_request(const NativeSession& s, std::vector<int32_t>
     if (s.slot > 0) {
         BSlot& sl = bs[(size_t) s.slot];
         sl.cached = !held.empty();
-        sl.cvec = cvec_cached;
+        sl.adapter = adapter_cached;
         sl.ids = std::move(held);
         sl.imgs.clear();
         sl.checks.clear();

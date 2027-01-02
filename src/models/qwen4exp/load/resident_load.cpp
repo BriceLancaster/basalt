@@ -74,6 +74,8 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        uint64_t ring_bytes = 0;
+        uint64_t arena_room = 0;   // the room below an explicit budget that holds the whole copy (0: the budget stands)
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -85,6 +87,8 @@ int resident_load(Context& context) {
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(hm, ram_res, o.resident_pin, base_extra, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
+            // read around the file cache instead, they take the same RAM for a ring of their own
+            if (cache_keep > 0 && src.open_file_ring()) ring_bytes = cache_keep;
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
             const uint64_t room_avail = have_hm
@@ -95,6 +99,8 @@ int resident_load(Context& context) {
             if (have_hm && o.resident_budget > 0 && copy < std::min(o.resident_budget, complement))
                 basalt::log::warn("basalt generate", "--resident-budget-gib %.2f: limiting the RAM copy target to %.1f GiB "
                                   "to leave the RAM floor free", (double) o.resident_budget / kGiB, (double) copy / kGiB);
+            else if (have_hm && resident_arena_budget(o.resident_budget, room_avail, o.resident_pin) < o.resident_budget)
+                arena_room = room_avail;
             if (avail > 0) {
                 // Only the final tier report knows which experts stay on the SSD.
                 // where the commit charge bounds the reading, "free" is the free commit charge, not RAM
@@ -154,6 +160,12 @@ int resident_load(Context& context) {
                                                      resident_headroom, o.resident_budget, &rank,
                                                      false, o.gpus.mode != basalt::program::GpuMode::One,
                                                      victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
+        // Only the prompt slots kept beside the copy show whether the arena needed more than that room.
+        if (resident_ok && arena_room > 0 && lend_from >= 0 &&
+            src.resident_lent_slots() + src.quota_reserved_slots() < xcache.slots() - lend_from)
+            basalt::log::warn("basalt generate", "--resident-budget-gib %.2f: limiting the pinned arena to %.2f GiB "
+                              "to leave the RAM floor free; the RAM copy target fits",
+                              (double) o.resident_budget / 1073741824.0, (double) arena_room / 1073741824.0);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;
@@ -166,7 +178,9 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (o.serve && o.resident_budget == 0) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
+        if (o.serve && resident_ok) basalt::platform::watch_resident_ram(true, src.resident_bytes());
+        if (o.serve && (o.resident_budget == 0 || o.resident_pin))
+            basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(ram_res));
         if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
@@ -183,8 +197,16 @@ int resident_load(Context& context) {
         }
         if (resident_ok) {
             // the copy is registered with the driver once the pass has filled it, and what it pinned then sizes the loans
-            context.after->push_back([&](std::string& e) {
+            context.after->push_back([&, ring_bytes](std::string& e) {
                 if (!src.finish_complement(context.loader->unbuffered(), e)) return false;
+                if (ring_bytes > 0) {
+                    std::string why;
+                    if (src.fill_file_ring(ring_bytes, why))
+                        basalt::log::info("basalt generate", "the experts left in the file are read around the file cache, "
+                                             "into %.1f GiB of RAM", (double) ring_bytes / 1073741824.0);
+                    else
+                        basalt::log::warn("basalt generate", "%s: they are read through the file cache", why.c_str());
+                }
                 if (o.serve) basalt::platform::watch_resident_ram(true, src.resident_bytes());
                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                      "cache; adaptive swaps %s",

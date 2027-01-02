@@ -599,6 +599,29 @@ void test_a_damaged_image_is_refused_wherever_the_damage_is() {
     CHECK(g.ids("a") == undisturbed());
 }
 
+/// A chat in RAM holds the session's text in other pieces. A chat's prompt would take that spelling; the session keeps its own.
+void test_a_held_chat_does_not_respell_a_session() {
+    Engine g(1);
+    std::string e;
+    CHECK(g.rt->text_tokenizer.load(R"({"a":1,"b":2,"ab":3,"c":4})", "", "[1,1,1,1,1]", e));
+    g.opts.prompt_cache = 4;
+    g.rt->conversations.emplace((size_t) 1 << 20, (size_t) 4);
+    basalt::core::SavedConversation held;
+    held.live.ids.assign(21, 3);
+    held.live.ids[0] = 4;
+    held.live.state_a = decltype(held.live.state_a)(sizeof(uint64_t));
+    held.kv.resize(1);
+    CHECK(g.rt->conversations->put(std::move(held), 0));
+    std::vector<int32_t> spelled{4};
+    std::string words = " 4";
+    for (int i = 0; i < 20; ++i) { spelled.insert(spelled.end(), {1, 2}); words += " 1 2"; }
+    spelled.push_back(4);
+    g.native("CREATE a 2048");
+    g.native("INFER a 4" + words + " 4");
+    const auto ids = g.ids("a");
+    CHECK(ids.size() > spelled.size() && std::equal(spelled.begin(), spelled.end(), ids.begin()));
+}
+
 void all_tests() {
     for (const int slots : {0, 1})
         for (const int tokens : {30, 300}) test_replies_are_the_same_after_a_chat(slots, tokens);
@@ -612,6 +635,7 @@ void all_tests() {
     test_an_undone_reply_leaves_the_session_as_it_was(true);
     test_a_session_goes_on_from_the_tokens_it_is_given();
     test_each_slot_keeps_its_own_session();
+    test_a_held_chat_does_not_respell_a_session();
     test_a_short_pool_takes_an_idle_session();
     test_a_reply_needs_no_ram_for_a_copy_of_the_session();
     test_a_save_that_cannot_be_written_leaves_the_session_as_it_was();

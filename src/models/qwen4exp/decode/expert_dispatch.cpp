@@ -3,10 +3,13 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/core/pinned.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -18,7 +21,6 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -116,6 +118,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
         }
     } job_of_reset{d, ids, n};
+    const int expert_place = models::qwen4exp::adapter_place(d.layers, models::qwen4exp::Proj::ExpertDown);
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
@@ -134,7 +137,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
-    if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
+    // the file's experts go through the source's ring when it has one and no other window is using it
+    std::unique_lock<std::mutex> ring_use;
+    basalt::core::FileRing* ring = d.src->file_ring();
+    if (ring != nullptr) {
+        ring_use = std::unique_lock<std::mutex>(*d.src->file_ring_use(), std::try_to_lock);
+        if (!ring_use.owns_lock()) ring = nullptr;
+    }
+    d.file_wants.clear();
+    d.file_jobs.clear();
+    if (ring == nullptr && n <= kMaxWindowEntries) advise_routed(d, ids, n);
     int32_t kind[kMaxWindowEntries];       // per entry: -1 CPU, 0 VRAM, 1 PCIe
     // the device planned the layer; only its CPU entries are the pool's
     const bool ext = d.plan != nullptr && d.plan->ext_kind != nullptr && n <= kMaxWindowEntries;
@@ -267,6 +279,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (kind[i] == 2) kind[i] = -1;
     if (peer_ok && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
+        d.peer->adapt(d.row_adapter == nullptr ? PeerExperts::RowAdapters{}
+                                               : PeerExperts::RowAdapters{d.adapters->slots(expert_place, d.peer->device()), d.adapters->stride(), d.row_adapter});
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
             basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
             d.failed = true;
@@ -346,6 +360,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 ExpertJobMulti& nj = d.jobs_multi[(size_t) jo];
                 nj.blob = b;
                 nj.nt = 0;
+                int fd = -1;
+                uint64_t off = 0;
+                if (ring != nullptr && d.src->file_extent(d.layers, e, fd, off)) {
+                    d.file_wants.push_back({off, lay.blob_size(d.layers, e)});
+                    d.file_jobs.push_back(jo);
+                }
                 if (per_exp) {
                     const auto& lf = lay.fmt[(size_t) d.layers];
                     NativeFmt ef;
@@ -372,10 +392,49 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++d.multi_entries;
         }
     const auto c3 = std::chrono::steady_clock::now();
+    ExpertPool::AfterDown adapt;
+    if (d.row_adapter != nullptr)
+        adapt = [&](const ExpertJobMulti& job, int t, const float* h) {
+            const int64_t i = (job.out[t] - out) / H;   // the entry: its row and its expert
+            if (const adapter::Factors* f = d.adapters->host(expert_place, d.row_adapter[i / k]))
+                adapter::add_expert(*f, d.adapters->places().list[(size_t) expert_place], (int) ids[i], h, job.out[t]);
+        };
     // the pool takes at most kMaxSplitMulti jobs a batch
-    for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)
-        d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data() + j0,
-                                       std::min(ExpertPool::kMaxSplitMulti, njobs - j0), !d.prompt);
+    const auto run_jobs = [&](ExpertJobMulti* jobs, int count) {
+        for (int j0 = 0; j0 < count; j0 += ExpertPool::kMaxSplitMulti)
+            d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], jobs + j0,
+                                           std::min(ExpertPool::kMaxSplitMulti, count - j0), !d.prompt, adapt ? &adapt : nullptr);
+    };
+    if (d.file_wants.empty()) {
+        run_jobs(d.jobs_multi.data(), njobs);
+    } else {
+        // the RAM's experts run while the file's are read, and the file's as they land
+        d.file_batch.clear();
+        size_t f = 0;
+        for (int j = 0; j < njobs; ++j) {
+            if (f < d.file_jobs.size() && d.file_jobs[f] == j) ++f;
+            else d.file_batch.push_back(d.jobs_multi[(size_t) j]);
+        }
+        std::string err;
+        const bool read = d.file_visit.run(*ring, d.file_wants, [&](const std::vector<FileVisit::Landed>& landed) {
+            if (!landed.empty()) d.file_batch.clear();
+            for (const FileVisit::Landed& x : landed) {
+                int& job = d.file_jobs[x.want];
+                d.file_batch.push_back(d.jobs_multi[(size_t) job]);
+                d.file_batch.back().blob = x.bytes;
+                job = -1;
+            }
+            run_jobs(d.file_batch.data(), (int) d.file_batch.size());
+        }, err);
+        if (!read) {   // the rest through the mapped file
+            basalt::log::warn("basalt", "%s (layer %lld)", err.c_str(), (long long) d.layers);
+            d.file_batch.clear();
+            for (const int job : d.file_jobs)
+                if (job >= 0) d.file_batch.push_back(d.jobs_multi[(size_t) job]);
+            run_jobs(d.file_batch.data(), (int) d.file_batch.size());
+        }
+        ring_use.unlock();
+    }
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {

@@ -16,11 +16,14 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/file_ring.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
 #include <atomic>
@@ -28,7 +31,6 @@
 #include <functional>
 #include <cstddef>
 #include <condition_variable>
-#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -194,6 +196,11 @@ public:
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
     }
 
+    /// The ring the source's experts in the file are read into around the OS file cache; nullptr when they are read through
+    /// the cache. One thread claims at a time: hold file_ring_use() for that.
+    virtual FileRing* file_ring() { return nullptr; }
+    virtual std::mutex* file_ring_use() { return nullptr; }
+
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
     virtual bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst);
     /// Asks the OS for these pairs' bytes ahead of the `blob` calls that read them.  False (nothing asked) by default.
@@ -243,6 +250,30 @@ struct GpuPlanSink {
 /// the CPU zeroed) and BEFORE `post[l]` (which reads it).  Both are stream-ordered on the loop's own stream.
 void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids, int64_t k);
 /// The pool half of the same decision; see `ExpertDispatch::is_hit`.
+
+/// An expert's host bytes for a copy that has read them when it returns (a GPU upload from pageable memory): the place the
+/// source's file ring still has them in, held until this goes, else ExpertSource::blob.
+class HostBlob {
+public:
+    HostBlob(ExpertSource& src, int64_t layer, int64_t expert) {
+        int fd = -1;
+        uint64_t off = 0;
+        ring_ = src.file_ring();
+        if (ring_ != nullptr && src.file_extent(layer, expert, fd, off)) held_ = ring_->find(off);
+        bytes_ = held_ != nullptr ? held_ : src.blob(layer, expert);
+    }
+    ~HostBlob() {
+        if (held_ != nullptr) ring_->release(held_);
+    }
+    HostBlob(const HostBlob&) = delete;
+    HostBlob& operator=(const HostBlob&) = delete;
+    const uint8_t* get() const { return bytes_; }
+
+private:
+    FileRing* ring_ = nullptr;
+    const uint8_t* held_ = nullptr;
+    const uint8_t* bytes_ = nullptr;
+};
 
 /// **A FILE-BACKED SOURCE: the experts section, memory-mapped, no cache.**
 ///
@@ -334,6 +365,8 @@ public:
     bool repin_finish(std::string& err);
     /// Backed primaries in the lend region (the suffix may have victim-quota holes).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// Lent slots the victim quota left unbacked on purpose.
+    int64_t quota_reserved_slots() const { return complement_quota_reserved_; }
     /// Highest slot the victim quota left unbacked, plus one (0 without a reserve): elastic-KV reclaim
     /// must not shrink the cache below this, or regrow cannot restore the reserved victims.
     int64_t quota_floor_slots() const { return complement_quota_hi_; }
@@ -433,6 +466,14 @@ public:
     /// `open`.
     bool advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const override;
 
+    /// Opens the reads of the experts left in the file around the OS file cache. False when the file system or the
+    /// platform has none: the cache then serves them, and needs its floor of RAM.
+    bool open_file_ring();
+    /// Gives the ring its places, in `bytes` of host memory. False (with `err`) without the memory for them.
+    bool fill_file_ring(uint64_t bytes, std::string& err);
+    FileRing* file_ring() override { return ring_memory_ != nullptr ? ring_.get() : nullptr; }
+    std::mutex* file_ring_use() override { return &ring_use_; }
+
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
@@ -443,7 +484,7 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
-    int64_t reads() const override { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
 private:
     struct AdviseWorker;
@@ -493,6 +534,10 @@ private:
     std::vector<detail::HomeRegion> homes_;
     uint64_t homes_reserve_ = 0;
     FileCache file_cache_;
+    std::unique_ptr<FileRing> ring_;
+    std::mutex ring_use_;
+    uint8_t* ring_memory_ = nullptr;
+    uint64_t ring_locked_ = 0;
     bool exchange_live() const;   // a staged exchange's buffer is still read in place of a slot
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)
     std::vector<std::pair<size_t, uint64_t>> homes_pending_;   // (expert index, place) of an uncommitted take
@@ -523,7 +568,6 @@ private:
         double reg_s = 0;
         bool pinned_ok = false;
         std::string note;
-        bool pin = false;
         std::chrono::steady_clock::time_point pin_t0{};
         double alloc_s = 0;
         uint64_t read_bytes = 0;
@@ -552,9 +596,9 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
-    int64_t reads_ = 0;
-    int fd_ = -1;
-    std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    std::atomic<int64_t> reads_{0};
+    std::shared_ptr<const platform::OpenedFile> file_;
+    std::string path_;   ///< the mapped file's path for diagnostics
 };
 
 // ================================ THE RESIDENT ARENA ================================
@@ -583,7 +627,7 @@ public:
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
-    int64_t reads() const { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     void prefetch(int64_t layer, int64_t expert) override;
@@ -597,6 +641,7 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    basalt::kernels::cpu::ExpertLayout layout_;
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     platform::MappedFile map_;       ///< the arena file, mapped read-only (not the PinnedArena)
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
@@ -604,7 +649,7 @@ private:
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
-    int64_t reads_ = 0;
+    std::atomic<int64_t> reads_{0};
     std::string note_;
     std::string ram_warning_;
     double gib_per_s_ = 0.0;
