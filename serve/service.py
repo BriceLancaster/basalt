@@ -246,13 +246,19 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         # If the explicit reserve already leaves only one token, clipping cannot lower that
                         # budget further. Cap the first window before the engine can draft past the boundary.
                         fixed = max_new > 1 and self.answer_room != "auto" and self.answer_room >= max_new - 1
-                        if thinking and not budget_ready and (fixed or not (isinstance(ids, PromptText) and ids.clip)):
+                        # A budget the client asked for, or a cap below the context, usually stands as it is: cap the
+                        # pass with it now, and settle it again only if the engine's count cuts the room (_settle_text_cap).
+                        ctx_now = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                        likely = budget is not None or max_new < ctx_now - CTX_SLACK
+                        if thinking and not budget_ready and (fixed or likely or not (isinstance(ids, PromptText) and ids.clip)):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
                             thinking and parser.state in UNOPENED and not thinking_n and not answered)
-                        capped = bool(budget) and may_think and budget - thought < cap
+                        # a model that writes its own opener reads as an answer until then: its thinking is capped too
+                        may_cap = may_think or (thinking and self.dialect.opens_thinking and not thinking_n and not answered)
+                        capped = bool(budget) and may_cap and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
                         # The request's own budget may cap a clipped text prompt's pass before the answer room lowers
@@ -361,8 +367,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                     budget = self.answer_budget(budget_req, max_new, budget)
                                     budget_ready = True
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
-                                    # a block dialect is still "between" before its thinking block opens (same rule as may_think)
-                                    capped = bool(budget) and may_think and budget - thought >= cap
+                                    # a block dialect is still "between" before its thinking block opens (same rule as may_cap)
+                                    capped = bool(budget) and may_cap and budget - thought >= cap
                                 if t is None:               # a progress line or a heartbeat, neither an answer
                                     for _ev in _drain_pending():
                                         yield "event", _ev

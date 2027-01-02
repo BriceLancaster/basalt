@@ -134,7 +134,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_whole_reply_has_one_call(self):
         self.serve(SERVED)
-        choice = self.post({"messages": ASK, "tools": TOOLS})["choices"][0]
+        choice = self.post({"messages": ASK, "tools": TOOLS, "max_tokens": 1000})["choices"][0]
         self.assertEqual(choice["finish_reason"], "tool_calls")
         (call,) = choice["message"]["tool_calls"]
         self.assertEqual((call["function"]["name"], json.loads(call["function"]["arguments"])),
@@ -143,7 +143,7 @@ class QuotedMarkersServed(Base):
 
     def test_a_streamed_reply_has_one_call(self):
         self.serve(SERVED)
-        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS})
+        reasoning, content, calls, finish = self.streamed({"messages": ASK, "tools": TOOLS, "max_tokens": 1000})
         self.assertEqual((reasoning, content, finish), ("Think.", "", "tool_calls"))
         self.assertEqual([(name, json.loads(arguments)) for name, arguments in calls], [("get_weather", {"city": QUOTING})])
 
@@ -252,7 +252,7 @@ class RetryRejectedCall(Base):
 
     def test_progress_and_rejections_without_retry_room_keep_the_fallback_in_order(self):
         reply = "Here " + self.bad * 2
-        for opts in ({"max_tokens": 170}, {"stop": ["STOP"]}):
+        for opts in ({"max_tokens": 170, "reasoning_budget_tokens": -1}, {"stop": ["STOP"]}):
             with self.subTest(opts=opts):
                 self.serve(reply, self.good)
                 self.assertEqual(self.streamed({**self.body, **opts}), ("", reply, [], "stop"))
@@ -273,8 +273,9 @@ class RetryRejectedCall(Base):
 
     def test_retry_keeps_the_requests_thinking_budget(self):
         self.serve(self.bad, "[THINK]" + "x" * 100 + "[/THINK]Too late.", self.good)
-        thought, text, calls, finish = self.streamed({**self.body, "reasoning_budget_tokens": 16})
-        self.assertLessEqual(len(thought), 16)
+        budget = len(self.tok.encode(self.bad, parse_special=True)) + 8      # the script's first pass holds the whole call
+        thought, text, calls, finish = self.streamed({**self.body, "reasoning_budget_tokens": budget})
+        self.assertLessEqual(len(thought), budget)
         self.assertEqual((text, calls, finish), ("", [("get_weather", '{"city":"Rome"}')], "tool_calls"))
 
     def test_no_retry_after_the_server_closed_the_thinking(self):
@@ -316,7 +317,7 @@ class RetryRejectedCall(Base):
                 run = self.engine.generate
                 self.engine.generate = lambda *a, **k: (
                     t if t is None else logprobs.token(t, (t, -0.5, [])) for t in run(*a, **k))
-                choice = self.post({**self.body, "max_tokens": cap, "logprobs": True})["choices"][0]
+                choice = self.post({**self.body, "max_tokens": cap, "reasoning_budget_tokens": -1, "logprobs": True})["choices"][0]
                 text = choice["message"]["content"]
                 self.assertEqual(text, "Here " + expected)
                 self.assertEqual("".join(e["token"] for e in choice["logprobs"]["content"]), text)

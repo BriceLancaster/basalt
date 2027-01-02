@@ -10,6 +10,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.models.mistral5 import ARGS, CALL, EOS, THINK, THINK_END, Mistral5
 from serve.prompt import CTX_SLACK, PromptText
 from serve.service_core import WRAP_SOFT_MAX
 from serve.service import Service
@@ -209,6 +210,100 @@ class BudgetWrap(unittest.TestCase):
         code, b = self.chat()
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+
+
+class MistralTokenizer(ByteTokenizer):
+    SPECIALS = ByteTokenizer.SPECIALS + [EOS, THINK, THINK_END, CALL, ARGS]
+
+
+class LateStopEngine(MockEngine):
+    """Mistral 5: writes [THINK] itself, one token a window. A soft stop reaches it before the next window or `late`
+    windows after it, as the timing between the server and the engine has it."""
+    THOUGHT = "Weighing each option in turn. " * 200
+    ANSWER = "The answer is 4."
+    takes_text = True
+
+    def __init__(self, tok, late):
+        super().__init__(tok, "x", max_context=CTX)
+        self.late, self.caps = late, []
+        self.reply = THINK + self.THOUGHT + THINK_END + self.ANSWER + EOS
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
+        if isinstance(ids, PromptText):
+            self.counted = len(ids.ids())
+            if ids.clip:
+                max_new = min(max_new, CTX - CTX_SLACK - self.counted)
+            ids.set_counted(self.counted, max_new)
+            yield None
+            ids = ids.ids()
+        self.caps.append(max_new)
+        said = self.tok.decode(list(ids)).split("[/INST]")[-1]      # what the reply holds so far
+        out = self.reply[len(said):] if self.reply.startswith(said) else self.ANSWER + EOS
+        late = self.late
+        for t in self.tok.encode(out, parse_special=True)[:max_new]:
+            if stop_soon is not None and stop_soon.is_set():
+                if late == 0:
+                    return
+                late -= 1
+            if cancel.is_set():
+                return
+            yield t
+
+
+class MistralBudget(unittest.TestCase):
+    def ask(self, late, fit=False, reply=None, **kw):
+        tok, dialect = MistralTokenizer(), Mistral5()
+        engine = LateStopEngine(tok, late)
+        engine.reply = reply or engine.reply
+        svc = Service(engine, tok, dialect.template(None), dialect=dialect, fit_max_tokens=fit)
+        httpd = serve(svc, port=0)
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=20)
+            body = {"model": "m5", "messages": [{"role": "user", "content": "two plus two?"}], **kw}
+            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            reply = json.loads(r.read())
+            c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(r.status, 200, reply)
+        return reply["choices"][0]["message"], engine
+
+    def test_the_cut_does_not_depend_on_when_a_stop_arrives(self):
+        for name, kw in (("cap", {"max_tokens": 200}), ("cap, fitted", {"max_tokens": 200, "fit": True}),
+                         ("budget", {"max_tokens": 400, "reasoning_budget_tokens": 50}),
+                         ("budget, no cap", {"reasoning_budget_tokens": 50})):
+            with self.subTest(name):
+                (first, engine), (second, _) = self.ask(0, **kw), self.ask(1, **kw)
+                budget = kw.get("reasoning_budget_tokens", 100)
+                self.assertEqual(engine.caps[0], budget, "the pass is capped at the budget")
+                self.assertEqual(first["reasoning_content"], LateStopEngine.THOUGHT[:budget - 1])   # [THINK] is the first
+                self.assertEqual(first["content"], LateStopEngine.ANSWER)
+                self.assertEqual(first, second)
+
+    def test_a_reply_past_the_capped_pass_goes_on_whole(self):
+        # no thinking at all, and a call the capped pass cuts: the next pass goes on with nothing inserted
+        long = "Four, as two and two make it. " * 5
+        message, engine = self.ask(0, reply=long + EOS, max_tokens=400, reasoning_budget_tokens=50)
+        self.assertEqual((message["content"], message.get("reasoning_content") or ""), (long, ""))
+        self.assertEqual(engine.caps, [50, 350])
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {
+            "type": "object", "properties": {"q": {"type": "string"}}}}}]
+        call = THINK + "Look it up." + THINK_END + CALL + "search" + ARGS + '{"q": "' + "two plus two " * 5 + '"}'
+        message, engine = self.ask(0, reply=call + EOS, max_tokens=400, reasoning_budget_tokens=50, tools=tools)
+        self.assertEqual(message["reasoning_content"], "Look it up.")
+        self.assertEqual([json.loads(c["function"]["arguments"]) for c in message["tool_calls"]], [{"q": "two plus two " * 5}])
+        self.assertEqual(engine.caps[0], 50)
+
+    def test_a_fitted_cap_the_context_cuts_settles_the_budget_again(self):
+        # a cap just under the context: the first pass goes out with its budget, then the engine's count lowers both
+        cap = CTX - CTX_SLACK - 1
+        message, engine = self.ask(0, fit=True, max_tokens=cap)
+        room = CTX - CTX_SLACK - engine.counted
+        self.assertLess(room, cap)
+        self.assertEqual(len(message["reasoning_content"]) + 1, room - 512)
+        self.assertEqual(message["content"], LateStopEngine.ANSWER)
 
 
 if __name__ == "__main__":
