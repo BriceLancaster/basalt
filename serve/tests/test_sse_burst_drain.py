@@ -1,6 +1,7 @@
 """Tests for non-blocking SSE burst draining in EngineSolo and Service."""
 from __future__ import annotations
 
+import itertools
 import queue
 import sys
 import threading
@@ -300,13 +301,34 @@ class TestSseBurstDrain(unittest.TestCase):
         eng.generate = one_shot
         svc = Service(eng, tok, Mistral5Template(), dialect=Mistral5())
         svc.reasoning_budget_tokens = 3
-        with mock.patch.object(svc, "answer_budget", return_value=3):
+        # A pass the budget does not cap up front: this engine never stops by itself, so the service has to.
+        with mock.patch.object(svc, "answer_budget", return_value=3), \
+             mock.patch.object(Mistral5, "opens_thinking", False):
             evs = []
             for kind, val in svc.run([1], True, [], 64, {}, threading.Event()):
                 if kind == "event":
                     evs.append((val.kind, val.text))
         self.assertEqual("".join(t for k, t in evs if k == "reasoning"), "ab")
         self.assertGreaterEqual(calls, 2)
+
+        # The first pass of a model that opens its own thinking is capped up front, and the engine ends it there.
+        caps = []
+
+        def capped(ids, max_new, *a, **kw):
+            caps.append(max_new)
+            if len(caps) == 1:
+                yield from itertools.islice(orig_gen(ids, max_new, *a, **kw), max_new)
+                eng.last = {"finish": "length", "reused": 0}
+            else:
+                eng.last = {"finish": "stop", "reused": 0}
+
+        eng.generate = capped
+        with mock.patch.object(svc, "answer_budget", return_value=3):
+            evs = [(val.kind, val.text) for kind, val in svc.run([1], True, [], 64, {}, threading.Event())
+                   if kind == "event"]
+        self.assertEqual(caps[0], 3)
+        self.assertEqual("".join(t for k, t in evs if k == "reasoning"), "ab")
+        self.assertGreaterEqual(len(caps), 2)
 
         # Verify burst actually skips parser.feed on plain reasoning tokens when budget=0.
         seq_b = tok.encode("[THINK]Step one thinking smoothly[/THINK]Done!", parse_special=True)
